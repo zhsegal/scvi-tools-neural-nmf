@@ -224,6 +224,9 @@ def train_or_load_semantic_scvi(
     max_epochs: int,
     warmup_epochs: int,
     n_epochs_kl_warmup: int = 40,
+    semantic_ramp_epochs: int = 0,
+    train_size: float = 0.9,
+    check_val_every_n_epoch: int = 1,
     labels_key: str = "cell_type",
     batch_key: str | None = None,
     **kwargs,
@@ -256,6 +259,9 @@ def train_or_load_semantic_scvi(
         max_epochs=max_epochs,
         warmup_epochs=warmup_epochs,
         n_epochs_kl_warmup=n_epochs_kl_warmup,
+        semantic_ramp_epochs=semantic_ramp_epochs,
+        train_size=train_size,
+        check_val_every_n_epoch=check_val_every_n_epoch,
     )
     _log(f"  SemanticSCVI done in {time.time() - t0:.1f}s")
     cache_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -273,6 +279,9 @@ def train_or_load_semantic_scviva(
     max_epochs: int,
     warmup_epochs: int,
     n_epochs_kl_warmup: int = 40,
+    semantic_ramp_epochs: int = 0,
+    train_size: float = 0.9,
+    check_val_every_n_epoch: int = 1,
     labels_key: str = "cell_type",
     sample_key: str = "sample",
     batch_key: str | None = None,
@@ -281,7 +290,9 @@ def train_or_load_semantic_scviva(
     k_nn: int = 20,
     stage1_kwargs: dict | None = None,
     init_type_blocks: str = "shared",
-    warm_start_encoder: bool = False,
+    warm_start_encoder: bool = True,
+    return_prespatial: bool = False,
+    prespatial_spatial_weight: float = 0.0,
     **kwargs,
 ):
     """Two-stage SemanticSCVIVA: Stage-1 SemanticSCVI seed -> warm-started joint model.
@@ -291,8 +302,13 @@ def train_or_load_semantic_scviva(
     niche-activation/composition targets. Stage 2 warm-starts the decoder and trains the
     joint model. Returns ``(stage1_model, stage2_model)``.
 
+    With ``return_prespatial=True`` a second stage-2 twin is also trained with
+    ``spatial_weight=prespatial_spatial_weight`` (default ``0`` -> spatial loss off), warm-started
+    identically from the same Stage-1 seed so it differs from the joint model **only** by the spatial
+    arms. Returns ``(stage1_model, prespatial_model, stage2_model)`` in that case.
+
     Cache: Stage 1 under ``cache_dir/stage1_semantic_scvi``, Stage 2 under
-    ``cache_dir/stage2_semantic_scviva``.
+    ``cache_dir/stage2_semantic_scviva`` (and the twin under ``cache_dir/stage2_prespatial``).
     """
     cache_dir = Path(cache_dir)
     stage1_dir = cache_dir / "stage1_semantic_scvi"
@@ -310,6 +326,9 @@ def train_or_load_semantic_scviva(
         max_epochs=max_epochs,
         warmup_epochs=warmup_epochs,
         n_epochs_kl_warmup=n_epochs_kl_warmup,
+        semantic_ramp_epochs=semantic_ramp_epochs,
+        train_size=train_size,
+        check_val_every_n_epoch=check_val_every_n_epoch,
         labels_key=labels_key,
         batch_key=batch_key,
         **stage1_kwargs,
@@ -334,37 +353,51 @@ def train_or_load_semantic_scviva(
         expression_embedding_key=expression_embedding_key,
     )
 
-    if stage2_dir.exists() and not force_train:
-        try:
-            model = SemanticSCVIVA.load(str(stage2_dir), adata=adata)
-            _log(f"  loaded SemanticSCVIVA from {stage2_dir}")
-            return stage1, model
-        except Exception as exc:
-            _log(f"  load failed ({exc!r}); retraining")
+    def _load_or_train_stage2(stage_dir, stage_kwargs, label):
+        if stage_dir.exists() and not force_train:
+            try:
+                m = SemanticSCVIVA.load(str(stage_dir), adata=adata)
+                _log(f"  loaded {label} from {stage_dir}")
+                return m
+            except Exception as exc:
+                _log(f"  load failed ({exc!r}); retraining {label}")
+        _log(
+            f"Training {label} (max_epochs={max_epochs}, warmup_epochs={warmup_epochs}, "
+            f"gate_mode={stage_kwargs.get('gate_mode', 'hard')}, "
+            f"spatial_weight={stage_kwargs.get('spatial_weight', 10)})..."
+        )
+        m = SemanticSCVIVA.from_semantic_scvi(
+            stage1,
+            adata,
+            semantic_map=semantic_map,
+            init_type_blocks=init_type_blocks,
+            warm_start_encoder=warm_start_encoder,
+            **stage_kwargs,
+        )
+        t0 = time.time()
+        m.train(
+            max_epochs=max_epochs,
+            warmup_epochs=warmup_epochs,
+            n_epochs_kl_warmup=n_epochs_kl_warmup,
+            semantic_ramp_epochs=semantic_ramp_epochs,
+            train_size=train_size,
+            check_val_every_n_epoch=check_val_every_n_epoch,
+        )
+        _log(f"  {label} done in {time.time() - t0:.1f}s")
+        stage_dir.parent.mkdir(parents=True, exist_ok=True)
+        m.save(str(stage_dir), overwrite=True)
+        _log(f"  saved to {stage_dir}")
+        return m
 
-    _log(
-        f"Training SemanticSCVIVA (max_epochs={max_epochs}, warmup_epochs={warmup_epochs}, "
-        f"gate_mode={kwargs.get('gate_mode', 'soft')})..."
+    model = _load_or_train_stage2(stage2_dir, kwargs, "SemanticSCVIVA")
+    if not return_prespatial:
+        return stage1, model
+
+    pre_kwargs = {**kwargs, "spatial_weight": prespatial_spatial_weight}
+    model_pre = _load_or_train_stage2(
+        cache_dir / "stage2_prespatial", pre_kwargs, "SemanticSCVIVA (pre-spatial)"
     )
-    model = SemanticSCVIVA.from_semantic_scvi(
-        stage1,
-        adata,
-        semantic_map=semantic_map,
-        init_type_blocks=init_type_blocks,
-        warm_start_encoder=warm_start_encoder,
-        **kwargs,
-    )
-    t0 = time.time()
-    model.train(
-        max_epochs=max_epochs,
-        warmup_epochs=warmup_epochs,
-        n_epochs_kl_warmup=n_epochs_kl_warmup,
-    )
-    _log(f"  SemanticSCVIVA done in {time.time() - t0:.1f}s")
-    stage2_dir.parent.mkdir(parents=True, exist_ok=True)
-    model.save(str(stage2_dir), overwrite=True)
-    _log(f"  saved to {stage2_dir}")
-    return stage1, model
+    return stage1, model_pre, model
 
 
 def train_or_load_nonneg_ldvae(

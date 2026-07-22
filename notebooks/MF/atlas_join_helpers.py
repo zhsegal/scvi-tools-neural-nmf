@@ -69,6 +69,7 @@ DATASET_NAME = {
     "B2": "borcherding23",
     "B3": "borcherding24",
     "B4": "geskin26",
+    "B5": "buus25",
 }
 
 # Per-paper QC thresholds (keyed by friendly name). Sourced from each paper's
@@ -84,6 +85,7 @@ QC_CONFIG = {
     "borcherding19": dict(min_genes=200, max_genes=3500, max_pct_mito=9, source="Borcherding 2019 CCR (200-3500 genes, <9% mito)"),
     "borcherding23": dict(min_genes=200, max_genes=3500, max_pct_mito=9, source="proxy borcherding19 (same lab; 2023 Methods sparse)"),
     "geskin26":      dict(min_genes=200, max_pct_mito=20, source="Geskin 2026 CIR (>=200 genes; mito was regressed -> cap 20%)"),
+    "buus25":        dict(min_genes=200, max_pct_mito=20, source="proxy herrera21 (multi-tissue CITE-seq; Buus 2025 CancDisc Methods TBD -> verify)"),
 }
 QC_OBS = ["n_genes", "total_counts", "pct_mito", "doublet_score", "predicted_doublet"]
 
@@ -168,6 +170,15 @@ def dataset_registry(nb_dir: Path) -> dict:
             meta=data / "B4_geskin2026_dupilumab_blood/meta/samples.tsv",
             tech_default="10x_5p", compartment_default="Blood",
             has_tcr=True, tcr_fmt="10x", in_expression=True,  # only SZ* libraries have contigs
+        ),
+        "B5": dict(
+            study="buus2025", source="cite_h5",
+            raw=data / "B5_buus2025_blood_skin/raw",
+            meta=data / "B5_buus2025_blood_skin/meta/samples.tsv",
+            tech_default="10x_5p", compartment_default=None,  # per-sample Blood/Skin
+            # CITE-seq: filtered_feature_bc_matrix.h5 carries GEX + Antibody Capture;
+            # GEX -> expression atlas, ADT kept cohort-local on obsm['X_adt'].
+            has_tcr=True, tcr_fmt="10x", in_expression=True, has_adt=True,
         ),
     }
     return R
@@ -668,9 +679,13 @@ def load_eccite_dataset(reg_entry, meta_df):
         sid = f"{donor}_{comp}"
         a = make_anndata(X, sym, bc, sid)
         cb = list(a.obs["_barcode"])
+        # disease_state is the authoritative clinical field (SS / leukemic MF / Healthy control);
+        # patients.tsv's `disease` column mislabels the SS donors as MF, so prefer disease_state.
+        _dstate = str(row.get("disease_state", "") or "").strip()
+        _disease = _dstate if _dstate and _dstate.lower() != "nan" else str(row.get("disease", "") or "")
         srow = {
             "donor": donor, "sample_id": sid,
-            "disease": str(row.get("disease", "")) or str(row.get("disease_state", "")),
+            "disease": _disease,
             "disease_stage": str(row.get("disease_stage", "")) or "NA",
             "sex": str(row.get("sex", "unknown")),
             "tissue": comp, "compartment": comp, "tech": "ECCITE",
@@ -828,6 +843,72 @@ def load_geskin26_hto(reg_entry, meta_df, run_hto=True):
     return ad.concat(parts, axis=0, join="outer", fill_value=0, index_unique=None)
 
 
+def load_buus2025_cite(reg_entry, meta_df):
+    """B5 (Buus 2025): CITE-seq + scTCR. Each 10x ``filtered_feature_bc_matrix.h5``
+    carries Gene Expression + Antibody Capture. GEX -> expression atlas (X /
+    ``raw_counts``); ADT kept COHORT-LOCAL on ``obsm['X_adt']`` (cells x panel) +
+    ``uns['adt_panel']`` -- NOT broadcast into the shared ``var``. Only primary ex-vivo
+    samples (perturbation timecourse filtered out upstream in meta/samples.tsv).
+    """
+    import anndata as ad
+    import numpy as np
+    import scanpy as sc
+
+    raw = Path(reg_entry["raw"])
+    parts = []
+    for _, row in meta_df.iterrows():
+        h5 = raw / row["gex_file"]
+        if not h5.exists():
+            print(f"  [B5] MISSING {row['gex_file']} — skip"); continue
+        full = sc.read_10x_h5(str(h5), gex_only=False)
+        full.var_names_make_unique()
+        ft = full.var["feature_types"].astype(str) if "feature_types" in full.var else None
+        if ft is not None and (ft == "Antibody Capture").any():
+            is_adt = (ft == "Antibody Capture").to_numpy()
+            gex = full[:, ~is_adt].copy()
+            adt = full[:, is_adt].copy()
+        else:
+            gex, adt = full.copy(), None  # GEX-only deposit -> no ADT (see runtime checkpoint)
+        sid = str(row["sample_id"])
+        cb = [_clean_bc(b) for b in gex.obs_names]
+        gex.layers["raw_counts"] = gex.X.copy()
+        gex.obs = gex.obs[[]].copy()
+        gex.obs["sample_id"] = sid
+        standardize_obs(gex, "B5", reg_entry["study"], row, cell_type_orig_col=None)
+        gex.obs["cell_id"] = make_cell_ids("B5", [sid] * gex.n_obs, cb)
+        gex.obs["sample_id"] = namespace("B5", sid)
+        gex.obs_names = gex.obs["cell_id"].to_numpy()
+        a = _keep_canon(gex)
+        if adt is not None and adt.n_vars:
+            Am = adt.X.toarray() if hasattr(adt.X, "toarray") else np.asarray(adt.X)
+            # stash matrix + its OWN protein names; the Buus CITE panel size varies across
+            # samples (97-127), so we align by name (not position) after concat.
+            a.uns["_adt_names"] = list(adt.var_names.astype(str))
+            a.obsm["X_adt"] = Am.astype(np.float32)
+        parts.append(a)
+        print(f"  [B5] {sid}: GEX {a.shape}" + (f"  ADT {adt.n_vars}" if adt is not None else "  (no ADT)"))
+    out = ad.concat(parts, axis=0, join="outer", fill_value=0, index_unique=None)
+    # ad.concat drops obsm of inconsistent width across parts -> rebuild X_adt over the UNION
+    # protein panel, placed BY NAME (cells of a sample lacking a protein stay NaN there).
+    adt_parts = [(p.obs_names.to_numpy(), p.uns["_adt_names"], p.obsm["X_adt"])
+                 for p in parts if "X_adt" in p.obsm]
+    if adt_parts:
+        names, seen = [], set()
+        for _, nm, _ in adt_parts:
+            for n in nm:
+                if n not in seen:
+                    seen.add(n); names.append(n)
+        col = {n: i for i, n in enumerate(names)}
+        pos = {cid: i for i, cid in enumerate(out.obs_names)}
+        A = np.full((out.n_obs, len(names)), np.nan, dtype=np.float32)
+        for cids, nm, mat in adt_parts:
+            A[np.ix_([pos[c] for c in cids], [col[n] for n in nm])] = mat
+        out.obsm["X_adt"] = A
+        out.uns["adt_panel"] = names
+        print(f"  [B5] ADT union panel: {len(names)} proteins across {len(adt_parts)} samples")
+    return out
+
+
 def build_standardized(label, nb_dir, force=False, run_scrublet=True):
     """Top-level: build/cache data/<LABEL>/processed/standardized.h5ad (post-QC)."""
     import scanpy as sc
@@ -862,6 +943,8 @@ def build_standardized(label, nb_dir, force=False, run_scrublet=True):
         a = load_eccite_dataset(reg, pd.read_csv(reg["meta"], sep="\t"))
     elif reg["source"] == "cellranger_h5_hto":
         a = load_geskin26_hto(reg, pd.read_csv(reg["meta"], sep="\t"))
+    elif reg["source"] == "cite_h5":
+        a = load_buus2025_cite(reg, pd.read_csv(reg["meta"], sep="\t"))
     else:
         a = load_persample_dataset(label, reg, pd.read_csv(reg["meta"], sep="\t"))
 
@@ -890,7 +973,7 @@ def build_tcr_table(nb_dir, force=False):
         return out
     REG = dataset_registry(Path(nb_dir))
     frames = []
-    for label in ["D1", "D3", "D5", "B2", "B4", "H"]:
+    for label in ["D1", "D3", "D5", "B2", "B4", "B5", "H"]:
         reg = REG[label]
         raw = Path(reg["raw"])
         meta = pd.read_csv(reg["meta"], sep="\t")
@@ -927,7 +1010,7 @@ def _tcr_for_sample(label, reg, raw, r):
         sid = f"{r['patient_id']}_{r['tissue']}"
         hits = sorted(raw.glob(f"{r['gsm_vdj']}_*_filtered_contig_annotations.csv.gz"))
         return sid, (airr_from_10x_contig(hits[0]) if hits else None)
-    if label in ("D5", "B2", "B4"):
+    if label in ("D5", "B2", "B4", "B5"):
         sid = str(r["sample_id"])
         cf = str(r.get("contig_file", "") or "").strip()
         path = raw / cf
@@ -983,6 +1066,7 @@ def concat_joint(nb_dir, standardized_paths: dict, tcr_parquet, force=False,
 
     drop_label = "D3" if brunner_keep == "D1" else "D1"
     parts, dropped = [], 0
+    adt_store, adt_panel = [], None  # cohort-local CITE-seq ADT (e.g. B5)
     for label, p in standardized_paths.items():
         a = sc.read_h5ad(p)
         if label == drop_label:
@@ -990,10 +1074,23 @@ def concat_joint(nb_dir, standardized_paths: dict, tcr_parquet, force=False,
             dropped += int(mask.sum())
             a = a[~mask].copy()
             print(f"[concat] {label}: dropped {int(mask.sum())} cells of shared Brunner donors")
+        if "X_adt" in a.obsm:
+            adt_store.append((a.obs["cell_id"].astype(str).to_numpy(), a.obsm["X_adt"]))
+            adt_panel = adt_panel or list(a.uns.get("adt_panel", []))
         parts.append(a)
     joint = ad.concat(parts, axis=0, join="outer", fill_value=0, index_unique=None)
     joint.obs_names = joint.obs["cell_id"].astype(str)
     assert joint.obs_names.is_unique, "duplicate cell_id after concat"
+    # re-attach cohort-local ADT: ad.concat drops an obsm not on every part, so place
+    # the CITE-seq cohort's X_adt into a full (n_obs x panel) array (NaN elsewhere).
+    if adt_store and adt_panel:
+        A = np.full((joint.n_obs, len(adt_panel)), np.nan, dtype=np.float32)
+        pos = {c: i for i, c in enumerate(joint.obs_names)}
+        for cids, mat in adt_store:
+            A[[pos[c] for c in cids]] = mat
+        joint.obsm["X_adt"] = A
+        joint.uns["adt_panel"] = adt_panel
+        print(f"[concat] attached X_adt: {int((~np.isnan(A[:,0])).sum())} cells x {len(adt_panel)} proteins")
     # friendly dataset names (also fixes any standardized cache built with short codes)
     joint.obs["dataset"] = joint.obs["dataset"].map(lambda d: DATASET_NAME.get(d, d)).astype("category")
     # canonical tissue vocab (also fixes caches built before _norm_tissue)

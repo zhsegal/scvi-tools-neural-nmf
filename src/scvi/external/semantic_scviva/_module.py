@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from scvi import REGISTRY_KEYS
 from scvi.module._constants import MODULE_KEYS
 from scvi.module.base import auto_move_data
-from scvi.nn import LinearDecoderSCVI
+from scvi.nn import Encoder, LinearDecoderSCVI
 
 from ..scviva._constants import SCVIVA_MODULE_KEYS
 from ..scviva._module import nicheVAE
@@ -56,6 +56,19 @@ class semantic_nicheVAE(nicheVAE):
         (soft blended with the label one-hot for labeled cells).
     gate_temperature, gate_blend_label, gate_entropy_weight, tie_gate_to_classifier
         Gating parameters.
+    type_block_sparsity_weight
+        L1 penalty on the type-block loadings (``0`` = off). The shared block is active for every
+        cell while a type block fires only for its own type, so a program common to all types costs
+        once in the shared block but ``T`` times if replicated across type blocks. The penalty makes
+        that replication expensive, routing common programs into the shared block and leaving only
+        genuinely type-specific signal in the type blocks.
+    shared_invariance_weight
+        Penalty on the mean squared correlation between the shared latent ``z`` and the cell-type
+        label (``0`` = off). Assumes cell type is known. Drives the shared block toward
+        type-agnostic *common* programs so type-specific variation is left to the per-type blocks;
+        pairs with ``gate_mode="hard"`` and ``semisupervised=False`` (no type-conditional prior /
+        classifier fighting it). Gated by ``semantic_loss_scale`` (off during warmup). Soft and
+        tunable -- a moderate weight is intended; very large values suppress per-type baselines.
     """
 
     def __init__(
@@ -83,6 +96,8 @@ class semantic_nicheVAE(nicheVAE):
         gate_blend_label: float = 0.5,
         gate_entropy_weight: float = 0.0,
         tie_gate_to_classifier: bool = True,
+        type_block_sparsity_weight: float = 0.0,
+        shared_invariance_weight: float = 0.0,
         **kwargs,
     ):
         kwargs.setdefault("gene_likelihood", "nb")
@@ -99,6 +114,29 @@ class semantic_nicheVAE(nicheVAE):
                 "semantic_nicheVAE only supports batch_representation='one-hot' "
                 "for the linear semantic decoder."
             )
+
+        # Standardize the z-encoder on the canonical scvi.nn.Encoder, configured to MATCH stage-1
+        # SemanticSCVI (split mean/var heads, exp variance, BatchNorm) so stage-2 can be warm-started
+        # with a clean strict load_state_dict. Stage-1's LDVAE encoder hardcodes BatchNorm, so we
+        # build BN here (not scVIVA's default LayerNorm) to keep the two encoders architecturally
+        # identical. Deterministic in __init__ -> save/load rebuilds the same encoder. Dims are read
+        # off the just-built scVIVA encoder (encode_covariates=False -> no covariate injection).
+        _old = self.z_encoder
+        _n_in = _old.encoder.fc_layers[0][0].in_features
+        _n_hidden = _old.dist_encoder.in_features
+        _n_out = _old.dist_encoder.out_features // 2
+        _n_layers = len(_old.encoder.fc_layers)
+        self.z_encoder = Encoder(
+            _n_in,
+            _n_out,
+            n_layers=_n_layers,
+            n_hidden=_n_hidden,
+            distribution=_old.distribution,
+            var_eps=_old.var_eps,
+            return_dist=_old.return_dist,
+            use_batch_norm=True,
+            use_layer_norm=False,
+        )
 
         # structured latent bookkeeping
         self.n_latent_block = n_latent
@@ -117,6 +155,8 @@ class semantic_nicheVAE(nicheVAE):
         self.use_decoder_batch_norm = use_decoder_batch_norm
         self.decorrelation_loss_weight = decorrelation_loss_weight
         self.min_cor = min_cor
+        self.type_block_sparsity_weight = type_block_sparsity_weight
+        self.shared_invariance_weight = shared_invariance_weight
 
         # replace the expression decoder with a positive linear (NMF) decoder over z_eff
         self.decoder = LinearDecoderSCVI(
@@ -162,6 +202,11 @@ class semantic_nicheVAE(nicheVAE):
 
     def _compute_gate(self, z: torch.Tensor, y: torch.Tensor | None) -> torch.Tensor:
         """Per-cell weights over the ``T`` type-blocks; shape ``(..., T)``."""
+        # keep inputs on the module's device (no-op in the generative graph, but makes
+        # direct calls device-safe — e.g. passing a CPU latent to a GPU-trained model)
+        z = z.to(self.device)
+        if y is not None:
+            y = y.to(self.device)
         lead = z.shape[:-1]
         T = self.n_type_blocks
 
@@ -225,6 +270,29 @@ class semantic_nicheVAE(nicheVAE):
         gram = W_normalized @ W_normalized.T
         off_diag = gram - torch.eye(gram.shape[0], device=W.device)
         return torch.clamp((off_diag**2).mean(), min=self.min_cor)
+
+    def _shared_invariance_loss(self, z_shared: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        """Mean squared correlation between the shared latent and the cell-type label.
+
+        Drives the shared block toward type-agnostic (common) programs by penalizing any
+        linear dependence between each shared-latent dimension and the cell-type indicators
+        (~ between-class variance of the standardized latent). Returns ``0`` when fewer than
+        two valid labeled cells are present.
+        """
+        z = z_shared.reshape(-1, z_shared.shape[-1])
+        yy = y.reshape(-1).long()
+        valid = (yy >= 0) & (yy < self.n_type_blocks)
+        if int(valid.sum()) < 2:
+            return z.new_zeros(())
+        z = z[valid]
+        # standardize latent dims (B, L)
+        z = (z - z.mean(0)) / (z.std(0) + 1e-6)
+        # cell-type indicators, restricted to classes present in the batch (B, C)
+        Y = F.one_hot(yy[valid], self.n_type_blocks).float()
+        Y = Y[:, Y.sum(0) > 0]
+        Y = (Y - Y.mean(0)) / (Y.std(0) + 1e-6)
+        R = (z.T @ Y) / z.shape[0]  # (L, C) Pearson correlations
+        return (R**2).mean()
 
     def _semantic_loss(self, W: torch.Tensor) -> torch.Tensor:
         if self.loss_mode == "centroid":
@@ -402,6 +470,25 @@ class semantic_nicheVAE(nicheVAE):
         extra = extra + weighted_sem
         loss_output.extra_metrics["coherence_loss"] = weighted_sem
         loss_output.extra_metrics["semantic_scale"] = self.semantic_loss_scale
+
+        # L1 on the type-block loadings: a program common to all types is cheaper in the (unpenalized,
+        # always-active) shared block than replicated across the T type blocks, so this routes shared
+        # programs into the shared block and keeps only type-specific signal in the type blocks.
+        if self.type_block_sparsity_weight != 0:
+            type_W = W[:, self.n_latent_block :]  # shared block is the first n_latent_block columns
+            sparsity = type_W.abs().mean()
+            extra = extra + self.type_block_sparsity_weight * sparsity
+            loss_output.extra_metrics["type_block_sparsity"] = sparsity
+
+        # drive the shared block toward type-agnostic (common) programs: penalize correlation
+        # between the shared latent and the (known) cell-type label so type-specific variation
+        # is routed into the per-type blocks. gated by semantic_loss_scale (warmup).
+        if self.shared_invariance_weight != 0:
+            z_shared = inference_outputs[MODULE_KEYS.QZ_KEY].loc  # (B, n_latent) shared block
+            y = tensors[REGISTRY_KEYS.LABELS_KEY]
+            inv = self._shared_invariance_loss(z_shared, y)
+            extra = extra + self.semantic_loss_scale * self.shared_invariance_weight * inv
+            loss_output.extra_metrics["shared_invariance"] = inv
 
         # optional: encourage the batch-marginal gate to use all cell-type blocks
         # (resists collapse to a single shared type) without forcing per-cell uniformity

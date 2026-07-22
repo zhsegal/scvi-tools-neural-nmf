@@ -51,7 +51,13 @@ class SemanticSCVIVA(SCVIVA):
     coherence_weight, loss_mode, n_gene_sample
         Semantic-loss parameters (see :class:`~scvi.model.SemanticSCVI`).
     gate_mode
-        ``"soft"`` (default), ``"hard"``, or ``"soft_label_blend"``.
+        ``"hard"`` (default; gate from the known label), ``"soft"``, or ``"soft_label_blend"``.
+    shared_invariance_weight
+        Penalty on the correlation between the shared latent and the cell-type label
+        (``0`` = off), forcing common programs into the shared block. Assumes labels are known.
+    semisupervised
+        Defaults to ``False``: no per-type mixture prior and no ``z -> y`` classification loss, so
+        the shared latent is free to be type-agnostic. Set ``True`` for the legacy behavior.
     decorrelation_loss_weight, weights_positive, gate_temperature, gate_blend_label,
     tie_gate_to_classifier
         See :class:`~scvi.external.semantic_scviva._module.semantic_nicheVAE`.
@@ -74,11 +80,13 @@ class SemanticSCVIVA(SCVIVA):
         coherence_weight: float = 10.0,
         loss_mode: Literal["centroid", "geometric"] = "geometric",
         n_gene_sample: int = 1024,
-        gate_mode: Literal["hard", "soft", "soft_label_blend"] = "soft",
+        gate_mode: Literal["hard", "soft", "soft_label_blend"] = "hard",
         gate_temperature: float = 1.0,
         gate_blend_label: float = 0.5,
         tie_gate_to_classifier: bool = True,
         decorrelation_loss_weight: float = 120.0,
+        shared_invariance_weight: float = 0.0,
+        semisupervised: bool = False,
         weights_positive: bool = True,
         n_hidden: int = 128,
         n_latent: int = 10,
@@ -111,6 +119,8 @@ class SemanticSCVIVA(SCVIVA):
             gate_blend_label=gate_blend_label,
             tie_gate_to_classifier=tie_gate_to_classifier,
             decorrelation_loss_weight=decorrelation_loss_weight,
+            shared_invariance_weight=shared_invariance_weight,
+            semisupervised=semisupervised,
             weights_positive=weights_positive,
             **kwargs,
         )
@@ -160,7 +170,7 @@ class SemanticSCVIVA(SCVIVA):
         semantic_map: torch.Tensor | None = None,
         n_latent: int | None = None,
         init_type_blocks: Literal["shared", "random"] = "shared",
-        warm_start_encoder: bool = False,
+        warm_start_encoder: bool = True,
         **model_kwargs,
     ) -> SemanticSCVIVA:
         """Build a SemanticSCVIVA and warm-start its decoder from a trained SemanticSCVI.
@@ -188,16 +198,28 @@ class SemanticSCVIVA(SCVIVA):
     # ------------------------------------------------------------------ #
     # training / inspection
     # ------------------------------------------------------------------ #
-    def train(self, max_epochs=None, warmup_epochs: int = 0, n_epochs_kl_warmup: int = 40, **kwargs):
-        """Train with the semantic-loss warmup (off for ``warmup_epochs``) + KL warmup."""
+    def train(
+        self,
+        max_epochs=None,
+        warmup_epochs: int = 0,
+        n_epochs_kl_warmup: int = 40,
+        semantic_ramp_epochs: int = 0,
+        **kwargs,
+    ):
+        """Train with the semantic-loss warmup (off for ``warmup_epochs``) + KL warmup.
+
+        When ``semantic_ramp_epochs > 0`` the semantic scale cosine-ramps 0->1 over that many
+        epochs after the warmup, instead of a hard step on at ``warmup_epochs``.
+        """
         from scvi.model._semantic_scvi import SemanticWarmupCallback
 
         callbacks = kwargs.get("callbacks", []) or []
-        if warmup_epochs > 0:
+        if warmup_epochs > 0 or semantic_ramp_epochs > 0:
             logger.info(
-                f"Semantic warmup: coherence loss OFF for {warmup_epochs} epochs ({self.module.loss_mode})."
+                f"Semantic warmup: coherence loss OFF for {warmup_epochs} epochs ({self.module.loss_mode})"
+                + (f", then cosine ramp over {semantic_ramp_epochs} epochs." if semantic_ramp_epochs > 0 else ".")
             )
-            callbacks.insert(0, SemanticWarmupCallback(warmup_epochs))
+            callbacks.insert(0, SemanticWarmupCallback(warmup_epochs, ramp_epochs=semantic_ramp_epochs))
             kwargs["callbacks"] = callbacks
 
         plan_kwargs = kwargs.get("plan_kwargs") or {}
@@ -206,8 +228,8 @@ class SemanticSCVIVA(SCVIVA):
 
         super().train(max_epochs=max_epochs, **kwargs)
 
-    def get_loadings(self) -> pd.DataFrame:
-        """Gene-by-factor loadings; columns are ``shared_*`` then ``<cell_type>_*`` blocks."""
+    def _factor_columns(self) -> list[str]:
+        """Factor names ``shared_*`` then ``<cell_type>_*`` blocks (loadings/z_eff column order)."""
         n_latent = self.module.n_latent_block
         T = self.module.n_type_blocks
         cols = [f"shared_{i}" for i in range(n_latent)]
@@ -217,7 +239,39 @@ class SemanticSCVIVA(SCVIVA):
         for t in range(T):
             name = ct_names[t] if t < len(ct_names) else f"ct{t}"
             cols += [f"{name}_{i}" for i in range(n_latent)]
-        return pd.DataFrame(self.module.get_loadings(), index=self.adata.var_names, columns=cols)
+        return cols
+
+    def get_loadings(self) -> pd.DataFrame:
+        """Gene-by-factor loadings; columns are ``shared_*`` then ``<cell_type>_*`` blocks."""
+        return pd.DataFrame(
+            self.module.get_loadings(), index=self.adata.var_names, columns=self._factor_columns()
+        )
+
+    @torch.inference_mode()
+    def get_latent_expansion(
+        self,
+        adata: AnnData | None = None,
+        indices=None,
+        batch_size: int | None = None,
+    ) -> pd.DataFrame:
+        """Per-cell structured factor intensities ``z_eff = concat(z, g_1·z, …, g_T·z)``.
+
+        Shape ``(n_obs, n_latent * (1 + n_labels))``; columns align 1:1 with :meth:`get_loadings`.
+        """
+        from scvi.module._constants import MODULE_KEYS
+
+        self._check_if_trained(warn=False)
+        adata = self._validate_anndata(adata)
+        scdl = self._make_data_loader(adata=adata, indices=indices, batch_size=batch_size)
+        rows = []
+        for tensors in scdl:
+            inf = self.module.inference(**self.module._get_inference_input(tensors))
+            z = inf[MODULE_KEYS.QZ_KEY].loc  # (B, n_latent) shared block
+            y = tensors[REGISTRY_KEYS.LABELS_KEY]
+            z_eff = self.module._assemble_z_eff(z, self.module._compute_gate(z, y))
+            rows.append(z_eff.reshape(-1, z_eff.shape[-1]).cpu())
+        z_eff = torch.cat(rows).numpy()
+        return pd.DataFrame(z_eff, index=adata.obs_names, columns=self._factor_columns())
 
 
 # ---------------------------------------------------------------------- #
@@ -244,25 +298,17 @@ def _expand_dual_linear(tgt, src, n_latent: int, T: int, init_type_blocks: str) 
 
 @torch.no_grad()
 def _warm_start_encoder(target, source) -> None:
-    """Best-effort encoder transfer (architectures differ: BN/LN, split vs fused heads)."""
+    """Copy the z-encoder from stage-1 into stage-2.
+
+    Both encoders are now ``scvi.nn.Encoder`` (semantic_nicheVAE standardizes its z-encoder to the
+    canonical split-head / exp-variance form), so this is a strict ``load_state_dict``. A mismatch
+    (e.g. differing ``n_hidden`` / ``n_layers`` / covariate config between the stages) is surfaced
+    loudly and the encoder is left freshly initialized.
+    """
     try:
-        result = target.z_encoder.encoder.load_state_dict(
-            source.z_encoder.encoder.state_dict(), strict=False
-        )
-        if result.missing_keys or result.unexpected_keys:
-            logger.warning(
-                f"Encoder FCLayers warm-start partial: missing={result.missing_keys}, "
-                f"unexpected={result.unexpected_keys}"
-            )
-        src_m, src_v = source.z_encoder.mean_encoder, source.z_encoder.var_encoder
-        de = target.z_encoder.dist_encoder
-        n_out = src_m.weight.shape[0]
-        de.weight.data[:n_out].copy_(src_m.weight.data)
-        de.weight.data[n_out:].copy_(src_v.weight.data)
-        de.bias.data[:n_out].copy_(src_m.bias.data)
-        de.bias.data[n_out:].copy_(src_v.bias.data)
+        target.z_encoder.load_state_dict(source.z_encoder.state_dict(), strict=True)
     except Exception as e:  # noqa: BLE001
-        logger.warning(f"Encoder warm-start failed; leaving encoder freshly initialized: {e}")
+        logger.warning(f"Encoder warm-start skipped (mismatch); leaving encoder fresh: {e}")
 
 
 @torch.no_grad()

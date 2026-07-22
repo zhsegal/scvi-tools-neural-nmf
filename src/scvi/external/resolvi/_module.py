@@ -741,8 +741,13 @@ class RESOLVAEGuide(PyroModule):
         self.n_obs = n_obs
         self.n_neighbors = n_neighbors
         self.median_distance = median_distance
-        self.downsample_counts_mean = downsample_counts_mean
-        self.downsample_counts_std = downsample_counts_std
+        # torch 2.9's LogNormal (used in forward) rejects numpy scalars; the priors arrive as
+        # np.float64 from compute_dataset_dependent_priors -> coerce to python float here so both
+        # training and RESOLVI.load (which runs a 1-step train in on_load) work.
+        self.downsample_counts_mean = (
+            None if downsample_counts_mean is None else float(downsample_counts_mean)
+        )
+        self.downsample_counts_std = float(downsample_counts_std)
 
         if self.dispersion == "gene":
             init_px_r = torch.full([n_input], 0.01)

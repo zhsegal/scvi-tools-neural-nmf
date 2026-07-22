@@ -158,7 +158,7 @@ def plot_sparsity(df, out_path, model_order, mass_frac=0.9, svg_path=None):
                       color="0.2", size=3, alpha=0.5)
         ax.set_title(title, fontsize=10)
         ax.set_xlabel("")
-        ax.tick_params(axis="x", rotation=45, labelsize=8)
+        ax.tick_params(axis="x", rotation=90, labelsize=8)
     fig.suptitle("Gene sparsity per factor — good models concentrate on few genes "
                  "(global Gini omitted: inflated by structural zeros in masked models)",
                  y=1.03, fontsize=11)
@@ -427,6 +427,41 @@ def train_all_models(adata, maps, cfg, cache_dir, seed=0, force=False):
         **cfg["EXPIMAP_KWARGS"],
     )
     models["expimap_k10"] = _ExpimapAdapter(expimap, a)
+    return models
+
+
+def train_semantic_variants(adata, maps, cfg, cache_dir, seed=0, force=False):
+    """Train one ``SemanticSCVI`` per gene embedding in ``maps``; return ``{name: adapter}``.
+
+    The *embedding-sweep* analogue of :func:`train_all_models`: the model is held
+    fixed (shared ``cfg["SEM_KWARGS"]`` / epochs / warmup) and only the semantic-map
+    prior differs, so the five modalities compare *embeddings* rather than models.
+
+    ``maps`` = {embedding_name: (n_genes, d) tensor} aligned to ``adata.var`` (gene
+    order; unaffected by cell subsampling — so this is reusable for stability
+    retrains). The special key ``"none"`` is an architecture-identical no-prior
+    ablation: ``coherence_weight=0`` (the semantic loss contributes nothing).
+    """
+    import scvi
+
+    from benchmark_helpers import _ScviAdapter, train_or_load_semantic_scvi
+
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    scvi.settings.seed = seed
+    bk = cfg["BATCH_KEY"]
+    models = {}
+    for name, smap in maps.items():
+        kw = dict(cfg["SEM_KWARGS"])
+        if name == "none":
+            kw["coherence_weight"] = 0.0
+        a = adata.copy()
+        m = train_or_load_semantic_scvi(
+            a, smap, cache_dir=cache_dir / f"semantic_{name}", force_train=force,
+            max_epochs=cfg["SEM_MAX_EPOCHS"], warmup_epochs=cfg["SEM_WARMUP"],
+            n_epochs_kl_warmup=cfg["SEM_KL_WARMUP"], batch_key=bk, **kw,
+        )
+        models[name] = _ScviAdapter(m, a)
     return models
 
 
@@ -785,3 +820,354 @@ td:first-child,th:first-child{{text-align:left}} .meta{{color:#666;font-size:.85
     path = out_dir / "report_modalities.html"
     path.write_text(html)
     return path
+
+
+# --------------------------------------------------------------------------- #
+# Modality 6 — evidence-grounded LLM agent (biological interpretability)
+# --------------------------------------------------------------------------- #
+def _agent_payloads(loadings_or_lists, adata, gene_mapping, libraries, semantic_map,
+                    n_top, layer, pop_mask):
+    """Build ``{label: {"genes", "evidence"}}`` payloads for the agent.
+
+    ``loadings_or_lists`` is either a genes×factors DataFrame (top-``n_top`` genes
+    per column) or a ``{label: [symbols]}`` dict (used as-is, e.g. controls /
+    planted programs). Evidence bundles are built once per factor.
+    """
+    import factor_evidence as fe
+    idmap, universe = symbol_map(adata, gene_mapping)
+    symbol_col = gene_mapping[1] if gene_mapping[1] in adata.var.columns else None
+    var_symbols = [idmap.get(v, v) for v in adata.var_names]
+
+    def _payload(genes):
+        ev = fe.build_factor_evidence(
+            genes, adata, symbol_col=symbol_col or "feature_name", layer=layer,
+            pop_mask=pop_mask, libraries=libraries, universe=universe,
+            semantic_map=semantic_map, var_symbols=var_symbols)
+        return {"genes": list(genes), "evidence": ev}
+
+    if isinstance(loadings_or_lists, dict):
+        return {lbl: _payload(g) for lbl, g in loadings_or_lists.items()}
+    L = loadings_or_lists
+    out = {}
+    for f in L.columns:
+        top = L[f].nlargest(n_top).index.tolist()
+        out[str(f)] = _payload([idmap.get(g, g) for g in top])
+    return out
+
+
+def make_control_lists(adata, gene_mapping, *, n_top=30, n_controls=20, seed=0):
+    """``n_controls`` random gene lists of size ``n_top`` drawn from the symbol
+    universe — the negative-control floor the agent must score below."""
+    _, universe = symbol_map(adata, gene_mapping)
+    pool = sorted(universe)
+    rng = np.random.default_rng(seed)
+    return {f"__control_{i}": list(rng.choice(pool, size=min(n_top, len(pool)), replace=False))
+            for i in range(n_controls)}
+
+
+def score_factors_with_agent(loadings_dict, adata, gene_mapping, libraries, *,
+                             cell_type_context, semantic_map=None, scorer=None,
+                             backend="cli", model=None, verify=True, cache_path=None,
+                             n_top=30, n_controls=20, control_seed=0, layer=None,
+                             pop_mask=None, max_workers=8, batch_size=10):
+    """Score every factor of every model with the evidence-grounded agent.
+
+    Each factor's top-``n_top`` genes get an evidence bundle
+    (``factor_evidence.build_factor_evidence``) and a structured verdict from
+    ``llm_scorers.EvidenceGroundedScorer``. ``n_controls`` random gene lists are
+    scored once to calibrate: each factor gets a ``ctrl_percentile`` (fraction of
+    controls it out-scores). ``backend="cli"`` (default) scores via the Claude
+    Code CLI (no API key); ``backend="api"`` uses the Anthropic API.
+    Returns ``(detail_df, summary_df, ctrl_scores)``.
+    """
+    from llm_scorers import EvidenceGroundedScorer
+    if scorer is None:
+        scorer = EvidenceGroundedScorer(model=model, backend=backend, cache_path=cache_path,
+                                        cell_type_context=cell_type_context, verify=verify,
+                                        max_workers=max_workers, batch_size=batch_size)
+
+    # controls (model-independent; scored once)
+    ctrl_scores = np.array([], float)
+    if n_controls:
+        controls = make_control_lists(adata, gene_mapping, n_top=n_top,
+                                       n_controls=n_controls, seed=control_seed)
+        cp = _agent_payloads(controls, adata, gene_mapping, libraries, semantic_map,
+                             n_top, layer, pop_mask)
+        cv = scorer.score_factors(cp)
+        ctrl_scores = np.array([v["score"] for v in cv.values()
+                                if v.get("score") == v.get("score")], float)
+
+    rows = []
+    for model_name, L in loadings_dict.items():
+        payloads = _agent_payloads(L, adata, gene_mapping, libraries, semantic_map,
+                                   n_top, layer, pop_mask)
+        verdicts = scorer.score_factors({f"{model_name}::{lbl}": p
+                                         for lbl, p in payloads.items()})
+        for lbl in payloads:
+            v = verdicts[f"{model_name}::{lbl}"]
+            sc = v.get("score", float("nan"))
+            # midrank percentile vs the control floor (ties count half), so a factor
+            # sitting AT the random floor scores ~0.5, not 1.0.
+            pct = (float((ctrl_scores < sc).mean() + 0.5 * (ctrl_scores == sc).mean())
+                   if ctrl_scores.size and sc == sc else float("nan"))
+            rows.append(dict(Model=model_name, Factor=lbl, program=v.get("program"),
+                             verdict=v.get("verdict"), score=sc,
+                             confidence=v.get("confidence"),
+                             evidence_agreement=v.get("evidence_agreement"),
+                             revised=v.get("revised"), ctrl_percentile=pct))
+    detail = pd.DataFrame(rows)
+    if detail.empty:
+        return detail, pd.DataFrame(), ctrl_scores
+
+    def _frac(col, val):
+        return lambda s: float((s == val).mean())
+
+    summary = (detail.groupby("Model").agg(
+        n_factors=("Factor", "size"),
+        mean_score=("score", "mean"),
+        mean_confidence=("confidence", "mean"),
+        frac_single_program=("verdict", _frac("verdict", "single_program")),
+        frac_noise=("verdict", _frac("verdict", "noise")),
+        mean_ctrl_percentile=("ctrl_percentile", "mean"),
+        frac_above_ctrl95=("ctrl_percentile", lambda s: float((s > 0.95).mean())),
+    ).reset_index())
+    return detail, summary, ctrl_scores
+
+
+def plot_agent_leaderboard(summary, out_path, model_order=None, svg_path=None):
+    """Grouped bars: mean agent confidence + fraction single_program per model,
+    with the negative-control floor implied by ``mean_ctrl_percentile``."""
+    d = summary.set_index("Model")
+    if model_order:
+        d = d.reindex([m for m in model_order if m in d.index])
+    x = np.arange(len(d))
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(max(6, 1.2 * len(d)), 3.4))
+    a1.bar(x, d["mean_confidence"].values, color="#1a4d7a")
+    a1.set_xticks(x); a1.set_xticklabels(d.index, rotation=45, ha="right", fontsize=7)
+    a1.set_ylabel("mean agent confidence"); a1.set_ylim(0, 1)
+    a1.set_title("Evidence-grounded agent: factor interpretability")
+    a2.bar(x - 0.2, d["frac_single_program"].values, 0.4, label="single_program", color="#2a9d8f")
+    a2.bar(x + 0.2, d["frac_noise"].values, 0.4, label="noise", color="#e76f51")
+    a2.set_xticks(x); a2.set_xticklabels(d.index, rotation=45, ha="right", fontsize=7)
+    a2.set_ylabel("fraction of factors"); a2.set_ylim(0, 1)
+    a2.legend(fontsize=7, frameon=False); a2.set_title("Verdict mix")
+    fig.tight_layout()
+    _save(fig, out_path, svg_path)
+    plt.show()
+    return fig
+
+
+# --------------------------------------------------------------------------- #
+# Modality 6 (GeneAgent replication) — faithful reimplementation of
+# Wang et al., Nature Methods 2025 (github.com/ncbi-nlp/GeneAgent). Each factor's
+# top-N genes are the "gene set"; the agent emits a process name + narrative +
+# a categorical per-claim verification report. The leaderboard below uses
+# GeneAgent's OWN claim-support fractions (not our old 0-100 score / controls).
+# See gene_agent/ and AGENT_SCORING_REPORT.md.
+# --------------------------------------------------------------------------- #
+def _top_symbols(L, idmap, n_top):
+    """{factor -> [top-n_top gene symbols]} from a genes×factors loadings frame."""
+    return {str(f): [idmap.get(g, g) for g in L[f].nlargest(n_top).index.tolist()]
+            for f in L.columns}
+
+
+# Substrings that mark a `claude -p` call that never produced content (usage/session
+# caps, rate limits, transient CLI errors). Such a cascade extracts 0 claims -> NaN.
+_GA_FAIL_SENTINELS = ("session limit", "usage limit", "hit your", "rate limit",
+                      "execution error", "please run /login", "invalid api key")
+
+
+def _gene_agent_failed(res):
+    """True if a cached/fresh GeneAgent result is degenerate and must be recomputed.
+
+    A real cascade extracts >=1 verification claim; a run that hit the Claude session
+    /usage limit (or otherwise errored) returns the error text as content, yields 0
+    claims, and poisons the cache as all-NaN. Detect both symptoms so a re-run with a
+    fresh quota recomputes instead of reloading the failure.
+    """
+    if not isinstance(res, dict):
+        return True
+    if not (res.get("claims_topic") or res.get("claims_analysis")):
+        return True
+    blob = " ".join(str(res.get(f, "")) for f in
+                    ("process_final", "final", "updated_topic",
+                     "summary_initial", "verification_topic", "verification_analysis")).lower()
+    return any(s in blob for s in _GA_FAIL_SENTINELS)
+
+
+def _write_gene_agent_report(path, model_name, factor, res):
+    """Persist the full cascade artifacts for one factor (GeneAgent-style text)."""
+    lines = [f"# {model_name} :: factor {factor}",
+             f"Process: {res['process_final']}", "", res["final"], "",
+             "=== Initial generation ===", f"Process: {res['process_initial']}",
+             res["summary_initial"], "", "=== Process-name claims ==="]
+    for c in res["claims_topic"]:
+        lines += [f"[{c['decision']}] {c['claim']}", f"  -> {c['result']}"]
+    lines += ["", "=== Updated analysis ===", res["updated_topic"], "",
+              "=== Narrative claims ==="]
+    for c in res["claims_analysis"]:
+        lines += [f"[{c['decision']}] {c['claim']}", f"  -> {c['result']}"]
+    Path(path).write_text("\n".join(lines))
+
+
+def run_gene_agent_on_factors(loadings_dict, adata, gene_mapping, *, out_dir,
+                              gmt_paths=(), n_top=30, model="sonnet", cache_path=None,
+                              timeout_outer=300, timeout_verify=900, mcp_python=None,
+                              reports_subdir="geneagent_reports", max_workers=4,
+                              streamlined=True):
+    """Run the GeneAgent cascade on every factor of every model.
+
+    ``gmt_paths`` are local MSigDB ``.gmt`` files used only as the offline
+    fallback for the enrichment tools. Returns ``(detail_df, summary_df)`` and
+    writes ``mod6_geneagent_{detail,summary}.csv`` + per-factor reports to
+    ``out_dir``. Resumable: one pickle-cache entry per (model, gene-set), saved
+    after each factor, so a re-run skips completed factors.
+
+    ``streamlined`` (default) uses the fast batched variant — 3 calls/factor
+    (generate, extract <=6 claims, ONE batched verify) instead of the faithful
+    cascade's 5 + 2*n_claims per-claim calls. Set ``streamlined=False`` for the
+    faithful 2-round per-claim cascade. The result-dict shape is identical either
+    way, so the cache/CSV/summary logic below is unchanged.
+
+    Factors are independent, so up to ``max_workers`` run concurrently (each is a
+    serial cascade of cold ``claude -p`` calls -> at most ``max_workers`` live
+    processes). Results match a serial run; the cache/CSV writes are lock-guarded.
+    """
+    import pickle
+    import threading
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    import gene_agent as ga
+
+    out_dir = Path(out_dir)
+    reports_dir = out_dir / reports_subdir
+    reports_dir.mkdir(parents=True, exist_ok=True)
+
+    mcp_config = ga.build_mcp_config(gmt_paths, out_dir / "geneagent_mcp.json", python=mcp_python)
+    empty_config = ga.build_empty_mcp_config(out_dir / "geneagent_empty_mcp.json")
+    agentphd = ga.AgentPhD(mcp_config, model=model, timeout=timeout_verify)
+
+    cache = {}
+    if cache_path and Path(cache_path).exists():
+        with open(cache_path, "rb") as fh:
+            cache = pickle.load(fh)
+
+    idmap, _ = symbol_map(adata, gene_mapping)
+    work = [(model_name, factor, genes)
+            for model_name, L in loadings_dict.items()
+            for factor, genes in _top_symbols(L, idmap, n_top).items()]
+
+    lock = threading.Lock()
+    rows = []
+    done = 0
+    total = len(work)
+
+    def _run_one(model_name, factor, genes):
+        nonlocal done
+        try:
+            key = f"{model}||{model_name}::{factor}||" + ",".join(sorted(genes))
+            with lock:
+                hit = cache.get(key)
+            if hit is not None and not _gene_agent_failed(hit):
+                res = hit
+            else:
+                # Slow LLM cascade — run WITHOUT holding the lock.
+                if streamlined:
+                    res = ga.streamlined_gene_agent(",".join(genes), agentphd=agentphd,
+                                                    empty_mcp_config=empty_config, model=model,
+                                                    timeout=timeout_outer)
+                else:
+                    res = ga.GeneAgent(",".join(genes), agentphd=agentphd,
+                                       empty_mcp_config=empty_config, model=model,
+                                       timeout=timeout_outer)
+                # Only persist real runs — never cache a session-limit/error failure,
+                # or the NaN reloads forever (drop any prior poisoned entry too).
+                with lock:
+                    if _gene_agent_failed(res):
+                        cache.pop(key, None)
+                    else:
+                        cache[key] = res
+                        if cache_path:
+                            with open(cache_path, "wb") as fh:
+                                pickle.dump(cache, fh)
+            _write_gene_agent_report(reports_dir / f"{model_name}__{factor}.txt",
+                                     model_name, factor, res)
+            decisions = [c["decision"] for c in res["claims_topic"] + res["claims_analysis"]]
+            n = len(decisions)
+            counts = {d: decisions.count(d) for d in ga.cascade.DECISIONS}
+            row = dict(
+                Model=model_name, Factor=factor, process=res["process_final"],
+                n_claims=n,
+                n_supported=counts["supported"], n_partial=counts["partially supported"],
+                n_refuted=counts["refuted"], n_unknown=counts["unknown"],
+                frac_supported=(counts["supported"] / n) if n else float("nan"))
+            with lock:
+                rows.append(row)
+                done += 1
+                pd.DataFrame(rows).to_csv(out_dir / "mod6_geneagent_detail.csv", index=False)
+                print(f"[{done}/{total}] {model_name}::{factor}  n_claims={n}", flush=True)
+            return row
+        except Exception as e:  # noqa: BLE001 — one bad factor must not abort the batch
+            with lock:
+                done += 1
+                print(f"[{done}/{total}] {model_name}::{factor}  FAILED: {e!r}", flush=True)
+            return None
+
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futures = [ex.submit(_run_one, *w) for w in work]
+        for fut in as_completed(futures):
+            fut.result()
+
+    rows.sort(key=lambda r: (r["Model"], r["Factor"]))
+    detail = pd.DataFrame(rows)
+    detail.to_csv(out_dir / "mod6_geneagent_detail.csv", index=False)
+    summary = summarize_gene_agent(detail)
+    summary.to_csv(out_dir / "mod6_geneagent_summary.csv", index=False)
+    return detail, summary
+
+
+def summarize_gene_agent(detail):
+    """Per-model summary from GeneAgent's own verification labels (claim-weighted
+    fractions of supported / partially supported / refuted / unknown)."""
+    if detail.empty:
+        return pd.DataFrame()
+    tot = detail.groupby("Model")[["n_supported", "n_partial", "n_refuted",
+                                   "n_unknown", "n_claims"]].sum()
+    nf = detail.groupby("Model")["Factor"].size().rename("n_factors")
+    denom = tot["n_claims"].replace(0, np.nan)
+    summary = pd.DataFrame({
+        "n_factors": nf,
+        "n_claims": tot["n_claims"],
+        "frac_supported": tot["n_supported"] / denom,
+        "frac_partial": tot["n_partial"] / denom,
+        "frac_refuted": tot["n_refuted"] / denom,
+        "frac_unknown": tot["n_unknown"] / denom,
+    }).reset_index()
+    return summary
+
+
+def plot_gene_agent_leaderboard(summary, out_path, model_order=None, svg_path=None):
+    """Stacked bars of claim-support mix per model (supported/partial/refuted/unknown),
+    ordered by fraction supported — GeneAgent's native reliability readout."""
+    d = summary.set_index("Model")
+    if model_order:
+        d = d.reindex([m for m in model_order if m in d.index])
+    cats = [("frac_supported", "supported", "#2a9d8f"),
+            ("frac_partial", "partially supported", "#e9c46a"),
+            ("frac_refuted", "refuted", "#e76f51"),
+            ("frac_unknown", "unknown", "#adb5bd")]
+    x = np.arange(len(d))
+    fig, ax = plt.subplots(figsize=(max(5, 1.1 * len(d)), 3))
+    bottom = np.zeros(len(d))
+    for col, label, color in cats:
+        vals = d[col].fillna(0).values
+        ax.bar(x, vals, bottom=bottom, color=color, label=label, width=0.7)
+        bottom += vals
+    ax.set_xticks(x); ax.set_xticklabels(d.index, rotation=45, ha="right", fontsize=8)
+    ax.set_ylabel("fraction of claims"); ax.set_ylim(0, 1)
+    ax.set_title("GeneAgent self-verification: claim support by model")
+    ax.legend(fontsize=7, frameon=False, ncol=2, loc="lower center", bbox_to_anchor=(0.5, 1.05))
+    fig.tight_layout()
+    _save(fig, out_path, svg_path)
+    plt.show()
+    return fig

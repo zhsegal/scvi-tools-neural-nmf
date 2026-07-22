@@ -951,21 +951,34 @@ class LDVAE(VAE):
 
 class SemanticLDVAE(LDVAE):
     """
-    Dual-Mode Semantic LDVAE.
-    Supports two types of semantic enforcement:
-    1. 'centroid': Penalizes genes far from the center of their assigned factor.
-    2. 'geometric': Enforces pairwise distance structure (Isometric Matching).
+    Multi-Mode Semantic LDVAE.
+    Supports five types of semantic enforcement (``loss_mode``):
+    1. 'centroid':  Penalizes genes far from the center of their assigned factor.
+    2. 'geometric': Matches the gene-gene loading Gram to the embedding Gram (MSE).
+    3. 'cka':       Proper linear CKA — centers BOTH Grams and compares scale-invariantly.
+    4. 'laplacian': netNMF-sc graph-Laplacian prior Tr(W^T L W) over the kNN gene graph.
+    5. 'jaccard':   Local kNN-neighborhood-overlap prior — matches each gene's top-k
+                    neighbors in the double-centered loading Gram to its top-k neighbors
+                    in the double-centered embedding Gram (differentiable soft-Jaccard or
+                    contrastive relaxation; see ``jaccard_relax``).
     """
     def __init__(
         self,
         n_input: int,
         semantic_map: torch.Tensor,
         coherence_weight: float = 10.0,
-        loss_mode: str = 'centroid', # 'centroid' or 'geometric'
-        n_gene_sample: int = 1024, 
+        loss_mode: str = 'centroid', # centroid | geometric | cka | laplacian | jaccard
+        n_gene_sample: int = 1024,
         use_importance_sampling: bool = True, # only for geometric mode
         use_huber_loss: bool = False,         # <--- NEW SWITCH
         huber_delta: float = 0.1,             # <--- NEW PARAMETER
+        center_similarity: bool = False,      # I1: double-center target Gram (strip global anisotropy)
+        neighbor_topk: int | None = None,     # I2: restrict loss to each gene's top-k neighbors
+        target_eig_rank: int | None = None,   # I3: low-rank target (top-r eigen-approx; r ~ n_latent)
+        mask_semantic_missing: bool = False,  # I4: drop zero-filled (zero-norm) genes from the loss
+        jaccard_topk: int = 10,               # jaccard: neighbors per gene (k)
+        jaccard_temp: float = 0.1,            # jaccard: sigmoid/logit temperature (T)
+        jaccard_relax: str = 'soft',          # jaccard: soft | contrastive | softsort_jml | lovasz | hard
         **kwargs,
     ):
         if "weights_positive" not in kwargs:
@@ -976,17 +989,91 @@ class SemanticLDVAE(LDVAE):
         self.register_buffer("semantic_map", semantic_map)
         self.coherence_weight = coherence_weight
         self.loss_mode = loss_mode
+        if loss_mode not in ('centroid', 'geometric', 'cka', 'laplacian', 'jaccard'):
+            raise ValueError(
+                f"loss_mode must be one of centroid/geometric/cka/laplacian/jaccard, got {loss_mode!r}"
+            )
         self.n_gene_sample = n_gene_sample
         self.use_importance_sampling = use_importance_sampling
         self.use_huber_loss = use_huber_loss
         self.huber_delta = huber_delta
-        
+        self.center_similarity = center_similarity
+        self.neighbor_topk = neighbor_topk
+        self.target_eig_rank = target_eig_rank
+        self.mask_semantic_missing = mask_semantic_missing
+        self.jaccard_topk = jaccard_topk
+        self.jaccard_temp = jaccard_temp
+        if jaccard_relax not in ('soft', 'contrastive', 'softsort_jml', 'lovasz', 'hard'):
+            raise ValueError(
+                f"jaccard_relax must be one of soft/contrastive/softsort_jml/lovasz/hard, "
+                f"got {jaccard_relax!r}"
+            )
+        self.jaccard_relax = jaccard_relax
+
         # This buffer is updated by the SemanticWarmupCallback
         self.register_buffer("semantic_loss_scale", torch.tensor(1.0))
-        
+
         gene_norms = torch.norm(semantic_map, p=2, dim=1)
-        probs = gene_norms + 1e-6        
-        self.register_buffer("sampling_probs", probs / probs.sum()) 
+        valid = gene_norms > 0
+        self.register_buffer("valid_gene_mask", valid, persistent=False)
+        probs = gene_norms + 1e-6
+        if mask_semantic_missing:
+            probs = torch.where(valid, probs, torch.zeros_like(probs))
+        self.register_buffer("sampling_probs", probs / probs.sum())
+
+        # --- Semantic-loss target precomputes (functions of the fixed semantic_map) ---
+        # Centering is NOT baked in here: for cka / centered geometric it is applied to BOTH
+        # Grams on the SAMPLED submatrix inside loss() (a slice of a full-G-centered matrix is
+        # not the centered slice). sem_target carries only the low-rank (eig) target.
+        self._use_target_precompute = target_eig_rank is not None
+        _need_sim = (
+            self._use_target_precompute
+            or (neighbor_topk is not None)
+            or (loss_mode == 'laplacian')
+            or (loss_mode == 'jaccard')
+        )
+        if _need_sim:
+            _S = torch.nn.functional.normalize(semantic_map, p=2, dim=1)
+            _sim_full = _S @ _S.t()  # raw gene-gene cosine [G, G]
+        if loss_mode == 'jaccard':
+            # Directed per-row top-k neighbor mask from the DOUBLE-CENTERED embedding Gram
+            # (strip the identity floor + dominant anisotropy before ranking). Fixed target.
+            _cen = self._double_center(_sim_full)
+            if mask_semantic_missing:  # keep zero-filled (missing) genes out of target sets
+                _cen = _cen.masked_fill(~valid.view(1, -1), float("-inf"))
+            k = min(int(jaccard_topk), max(_cen.shape[0] - 1, 1))
+            _c = _cen.masked_fill(
+                torch.eye(_cen.shape[0], dtype=torch.bool, device=_cen.device), float("-inf")
+            )
+            _nn = _c.topk(k, dim=1).indices
+            _t = torch.zeros(_cen.shape, dtype=torch.bool, device=_cen.device)
+            _t.scatter_(1, _nn, True)  # exactly k neighbors per row
+            self.register_buffer("sem_jaccard_target", _t, persistent=False)
+        if (neighbor_topk is not None) or (loss_mode == 'laplacian'):
+            if neighbor_topk is None:
+                raise ValueError("loss_mode='laplacian' requires neighbor_topk (kNN graph size).")
+            k = min(int(neighbor_topk), max(_sim_full.shape[0] - 1, 1))
+            _s = _sim_full.clone()
+            _s.fill_diagonal_(float("-inf"))
+            _nn = _s.topk(k, dim=1).indices
+            _mask = torch.zeros_like(_sim_full, dtype=torch.bool)
+            _mask.scatter_(1, _nn, True)
+            _adj = _mask | _mask.t()  # symmetric kNN adjacency
+            self.register_buffer("sem_neighbor_mask", _adj, persistent=False)
+        if self._use_target_precompute:
+            r = min(int(target_eig_rank), _sim_full.shape[0])
+            evals, evecs = torch.linalg.eigh(_sim_full)  # ascending eigenvalues
+            Vr = evecs[:, -r:]
+            _t = (Vr * evals[-r:]) @ Vr.t()
+            self.register_buffer("sem_target", _t, persistent=False)
+        if loss_mode == 'laplacian':
+            # Symmetric-normalized graph Laplacian L = I - D^-1/2 A D^-1/2 (dense [G, G];
+            # ~O(G^2) memory, fine at G~2.5k — use a sparse graph if G >> 5k).
+            _A = _adj.float()
+            _d = _A.sum(dim=1)
+            _dinv = torch.where(_d > 0, _d.rsqrt(), torch.zeros_like(_d))
+            _L = torch.eye(_A.shape[0], device=_A.device) - _dinv.unsqueeze(1) * _A * _dinv.unsqueeze(0)
+            self.register_buffer("sem_laplacian", _L, persistent=False)
 
     def get_effective_loadings(self):
         """
@@ -1013,6 +1100,43 @@ class SemanticLDVAE(LDVAE):
             
         return w_effective
 
+    @staticmethod
+    def _double_center(M):
+        """Double-center a square Gram: M - row_mean - col_mean + grand_mean."""
+        return M - M.mean(dim=1, keepdim=True) - M.mean(dim=0, keepdim=True) + M.mean()
+
+    @staticmethod
+    def _lovasz_grad(t_sorted):
+        """Lovász gradient of the Jaccard set-loss (Berman et al. 2018), per row.
+
+        ``t_sorted``: [..., N] binary {0,1} targets sorted (last dim) by DECREASING error.
+        Returns the per-position Lovász gradient (same shape) used as fixed coefficients on the
+        sorted errors — depends only on the (fixed) targets, so it carries no autograd history.
+        """
+        gts = t_sorted.sum(dim=-1, keepdim=True)                 # #positives per row (= k)
+        intersection = gts - t_sorted.cumsum(dim=-1)
+        union = gts + (1.0 - t_sorted).cumsum(dim=-1)
+        jaccard = 1.0 - intersection / union
+        jaccard[..., 1:] = jaccard[..., 1:] - jaccard[..., :-1]  # discrete derivative
+        return jaccard
+
+    def _softsort_topk_membership(self, s, topk_vals, temp, chunk: int = 256):
+        """SoftSort soft top-k membership (Prillo & Eisenschlos 2020).
+
+        ``p_ij = sum_{r=1..k} softmax_j(-|s_(r),i - s_ij| / temp)``: sum of the top-k rows of the
+        soft-sort matrix. Non-saturating — every candidate gets softmax mass (hence gradient), so
+        distant target neighbors can be recruited. Chunked over rows to bound the [chunk, k, G]
+        intermediate. ``s`` has -inf on the diagonal => softmax weight 0 there (self excluded).
+        """
+        parts = []
+        for lo in range(0, s.shape[0], chunk):
+            sb = s[lo:lo + chunk]                                # [b, G]
+            tv = topk_vals[lo:lo + chunk]                        # [b, k]
+            d = (tv.unsqueeze(2) - sb.unsqueeze(1)).abs()        # [b, k, G]
+            p = torch.softmax(-d / temp, dim=2).sum(dim=1)       # sum k soft-sort rows -> [b, G]
+            parts.append(p)
+        return torch.cat(parts, dim=0)
+
     def loss(self, *args, **kwargs):
         loss_output = super().loss(*args, **kwargs) # get original LDVAE loss
 
@@ -1031,37 +1155,140 @@ class SemanticLDVAE(LDVAE):
             raw_loss = (W_prob * distances).sum()
             weighted_loss = self.semantic_loss_scale * self.coherence_weight * raw_loss
 
-        elif self.loss_mode == 'geometric':
+        elif self.loss_mode in ('geometric', 'cka'):
             n_genes = self.semantic_map.shape[0]
             curr_sample = min(self.n_gene_sample, n_genes)
-            
+
             if self.use_importance_sampling:
                 indices = torch.multinomial(
-                    self.sampling_probs, 
-                    num_samples=curr_sample, 
-                    replacement=False
+                    self.sampling_probs,
+                    num_samples=curr_sample,
+                    replacement=False,
                 )
+            elif self.mask_semantic_missing:
+                valid_idx = self.valid_gene_mask.nonzero(as_tuple=True)[0]
+                perm = torch.randperm(valid_idx.numel(), device=self.device)
+                indices = valid_idx[perm[:curr_sample]]
             else:
                 indices = torch.randperm(n_genes, device=self.device)[:curr_sample]
-            
+
             W_sub = W[indices]
-            S_sub = self.semantic_map[indices]
-
             W_norm = torch.nn.functional.normalize(W_sub, p=2, dim=1)
-            S_norm = torch.nn.functional.normalize(S_sub, p=2, dim=1)
-            
-            sim_W = torch.mm(W_norm, W_norm.t()) 
-            sim_S = torch.mm(S_norm, S_norm.t())
+            sim_W = torch.mm(W_norm, W_norm.t())
 
-            # --- SWITCH: MSE vs Huber ---
-            if self.use_huber_loss:
-                # Huber: Robust to outliers (linear penalty for large errors)
-                raw_loss = torch.nn.functional.huber_loss(sim_W, sim_S, delta=self.huber_delta)
+            # Target gene-gene similarity (optional low-rank / eig correction)
+            if self._use_target_precompute:
+                sim_S = self.sem_target[indices][:, indices]
             else:
-                # MSE: Standard squared error (aggressive penalty for large errors)
-                raw_loss = torch.nn.functional.mse_loss(sim_W, sim_S)
-                
-            weighted_loss = self.semantic_loss_scale * self.coherence_weight * raw_loss 
+                S_norm = torch.nn.functional.normalize(self.semantic_map[indices], p=2, dim=1)
+                sim_S = torch.mm(S_norm, S_norm.t())
+
+            if self.loss_mode == 'cka':
+                # Proper linear CKA: center BOTH Grams on the sampled submatrix, compare
+                # scale-invariantly (1 - CKA). Centering cancels the constant positive floor of
+                # the non-negative-loading cosine; normalization removes scale, so a rank-<=K
+                # non-negative sim_W can align to the target's RELATIVE structure. Uses all
+                # sampled pairs (neighbor_topk is ignored in cka).
+                cW = self._double_center(sim_W)
+                cS = self._double_center(sim_S)
+                raw_loss = 1.0 - (cW * cS).sum() / (cW.norm() * cS.norm() + 1e-8)
+            else:  # geometric
+                if self.center_similarity:
+                    # Two-sided centering (fixed I1): center BOTH Grams, not just the target.
+                    sim_W = self._double_center(sim_W)
+                    sim_S = self._double_center(sim_S)
+                # Entry selection: kNN neighbors, off-diagonal (centered/low-rank), or full matrix
+                if self.neighbor_topk is not None:
+                    sel = self.sem_neighbor_mask[indices][:, indices]
+                    pred, tgt = sim_W[sel], sim_S[sel]
+                elif self.center_similarity or self._use_target_precompute:
+                    offdiag = ~torch.eye(sim_W.shape[0], dtype=torch.bool, device=sim_W.device)
+                    pred, tgt = sim_W[offdiag], sim_S[offdiag]
+                else:
+                    pred, tgt = sim_W, sim_S
+
+                if pred.numel() == 0:
+                    raw_loss = sim_W.sum() * 0.0
+                elif self.use_huber_loss:
+                    raw_loss = torch.nn.functional.huber_loss(pred, tgt, delta=self.huber_delta)
+                else:
+                    raw_loss = torch.nn.functional.mse_loss(pred, tgt)
+
+            weighted_loss = self.semantic_loss_scale * self.coherence_weight * raw_loss
+
+        elif self.loss_mode == 'laplacian':
+            # netNMF-sc graph-Laplacian prior on the loadings: Tr(W_hat^T L_sym W_hat) / G,
+            # L_sym = symmetric-normalized Laplacian of the kNN gene graph. Full-graph (sampling
+            # would cut edges); O(G^2 K) is cheap at G~2.5k. Row-normalized W_hat => the penalty
+            # acts on loading DIRECTION, pulling kNN-neighbor genes toward parallel loadings.
+            W_hat = torch.nn.functional.normalize(W, p=2, dim=1)
+            raw_loss = (W_hat * (self.sem_laplacian @ W_hat)).sum() / W_hat.shape[0]
+            weighted_loss = self.semantic_loss_scale * self.coherence_weight * raw_loss
+
+        elif self.loss_mode == 'jaccard':
+            # Local kNN-neighborhood-overlap prior. Full gene set (like laplacian; sampling
+            # would truncate neighborhoods). Build the double-centered cosine Gram of the
+            # loadings and compare each gene's top-k neighborhood to the fixed embedding
+            # top-k neighborhood (sem_jaccard_target) via a differentiable relaxation.
+            Wn = torch.nn.functional.normalize(W, p=2, dim=1)
+            sim_W = self._double_center(Wn @ Wn.t())  # [G, G], differentiable in W
+            t = self.sem_jaccard_target.float()
+            eye = torch.eye(sim_W.shape[0], dtype=torch.bool, device=sim_W.device)
+            if self.jaccard_relax == 'soft':
+                # Soft-Jaccard: replace the hard top-k indicator with a smooth per-row
+                # membership sigmoid((sim - tau)/T); tau = detached k-th similarity fixes the
+                # ~k budget while gradients still flow through sim_W.
+                s = sim_W.masked_fill(eye, float("-inf"))  # exclude self (sigmoid(-inf)=0)
+                tau = s.topk(self.jaccard_topk, dim=1).values[:, -1:].detach()
+                p = torch.sigmoid((s - tau) / self.jaccard_temp)
+                inter = (p * t).sum(dim=1)                 # soft |A ∩ B|
+                union = (p + t - p * t).sum(dim=1)         # soft |A ∪ B|
+                raw_loss = 1.0 - (inter / (union + 1e-6)).mean()
+            elif self.jaccard_relax == 'contrastive':
+                # per-row BCE, target neighbors positive vs the rest
+                pos_weight = torch.tensor(
+                    max(sim_W.shape[0] - 1 - self.jaccard_topk, 1) / max(self.jaccard_topk, 1),
+                    device=sim_W.device,
+                )  # correct the k-vs-(G-k) class imbalance
+                raw_loss = torch.nn.functional.binary_cross_entropy_with_logits(
+                    (sim_W / self.jaccard_temp)[~eye], t[~eye], pos_weight=pos_weight
+                )
+            elif self.jaccard_relax == 'softsort_jml':
+                # SoftSort differentiable top-k membership (non-saturating: softmax over ALL
+                # candidates, so distant target neighbors still get gradient) -> Jaccard Metric
+                # Loss (a metric: minimized iff p == t; = soft-IoU on hard targets, better
+                # conditioned). k target neighbors per row from sem_jaccard_target.
+                s = sim_W.masked_fill(eye, float("-inf"))          # exclude self
+                k = min(self.jaccard_topk, s.shape[1] - 1)
+                topk_vals = s.topk(k, dim=1).values                # [G, k], differentiable
+                p = self._softsort_topk_membership(s, topk_vals, self.jaccard_temp)  # [G, G]
+                inter = (p * t).sum(dim=1)                         # <p, t>
+                l1 = (p - t).abs().sum(dim=1)                      # ||p - t||_1
+                raw_loss = (1.0 - inter / (inter + l1 + 1e-6)).mean()
+            elif self.jaccard_relax == 'hard':
+                # Fully hard kNN-Jaccard: forward AND backward use the EXACT hard top-k membership
+                # of the loadings ({0,1}, exactly k per row). The top-k/scatter op is piecewise-
+                # constant in W, so its gradient is IDENTICALLY ZERO (a.e.) -> the semantic term is
+                # reported but contributes NO gradient and can never move the loadings. This is the
+                # honest hard objective (no straight-through surrogate): it cannot be optimized.
+                s = sim_W.masked_fill(eye, float("-inf"))          # exclude self
+                k = min(self.jaccard_topk, s.shape[1] - 1)
+                idx = s.topk(k, dim=1).indices                     # non-differentiable (integer)
+                p = torch.zeros_like(s)
+                p.scatter_(1, idx, 1.0)                            # {0,1}, exactly k per row; no path to W
+                inter = (p * t).sum(dim=1)                         # |A ∩ B|
+                union = (p + t - p * t).sum(dim=1)                 # |A ∪ B|
+                raw_loss = 1.0 - (inter / (union + 1e-6)).mean()   # requires_grad=False by construction
+            else:  # lovasz: exact convex extension of the Jaccard set-loss (dense gradient)
+                # Per gene-row binary problem: foreground = the k target neighbors. Lovász grad
+                # is never locally constant along the sorted errors -> recruits distant neighbors.
+                p = torch.sigmoid(sim_W / self.jaccard_temp).masked_fill(eye, 0.0)  # drop self
+                errors = (t - p).abs()                             # [G, G], m_ij in [0, 1]
+                m_sorted, perm = torch.sort(errors, dim=1, descending=True)
+                t_sorted = torch.gather(t, 1, perm)
+                grad = self._lovasz_grad(t_sorted)                 # fixed coefficients (no grad)
+                raw_loss = (torch.relu(m_sorted) * grad).sum(dim=1).mean()
+            weighted_loss = self.semantic_loss_scale * self.coherence_weight * raw_loss
 
         new_total_loss = loss_output.loss + weighted_loss
         object.__setattr__(loss_output, "loss", new_total_loss)

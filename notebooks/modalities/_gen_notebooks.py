@@ -107,19 +107,20 @@ NB_DIR = _find_nb_dir()
 
 # ====== PER-NOTEBOOK CONFIG (only this block differs across the modalities notebooks) ======
 RUN_NAME     = "%%RUN_NAME%%"        # -> benchmark_results/<RUN_NAME>_modalities, .model_cache_<RUN_NAME>
-DATASET_STEM = "%%DATASET_STEM%%"    # <stem>.h5ad + <stem>_{geneformer,genept_3large}.pt in NB_DIR
-LIB2_NAME    = "%%LIB2_NAME%%"       # NB_DIR/<LIB2_NAME>.gmt  (lib1_immune is universal)
+DATASET_STEM = "%%DATASET_STEM%%"    # <stem>.h5ad + <stem>_{geneformer,genept_3large}.pt in DATA_DIR
+LIB2_NAME    = "%%LIB2_NAME%%"       # DATA_DIR/<LIB2_NAME>.gmt  (lib1_immune is universal)
 BATCH_KEY    = %%BATCH_KEY%%          # batch / condition key for the VAEs + EXPIMAP
 BIO_VARS     = %%BIO_VARS%%           # mod5 biological obs columns (higher assoc = better)
 BATCH_VARS   = %%BATCH_VARS%%         # mod5 technical/batch obs columns (lower assoc = better)
 # ===========================================================================================
 
-ADATA_PATH = NB_DIR / f"{DATASET_STEM}.h5ad"
-SEMANTIC_CACHE_GENEFORMER = NB_DIR / f"{DATASET_STEM}_geneformer.pt"
-SEMANTIC_CACHE_GENEPT = NB_DIR / f"{DATASET_STEM}_genept_3large.pt"
-GENEPT_PICKLE_PATH = NB_DIR / "GenePT_gene_protein_embedding_model_3_text.pickle"
-LIB1_GMT = NB_DIR / "lib1_immune.gmt"
-LIB2_GMT = NB_DIR / f"{LIB2_NAME}.gmt"
+DATA_DIR = NB_DIR / "data"
+ADATA_PATH = DATA_DIR / f"{DATASET_STEM}.h5ad"
+SEMANTIC_CACHE_GENEFORMER = DATA_DIR / f"{DATASET_STEM}_geneformer.pt"
+SEMANTIC_CACHE_GENEPT = DATA_DIR / f"{DATASET_STEM}_genept_3large.pt"
+GENEPT_PICKLE_PATH = DATA_DIR / "GenePT_gene_protein_embedding_model_3_text.pickle"
+LIB1_GMT = DATA_DIR / "lib1_immune.gmt"
+LIB2_GMT = DATA_DIR / f"{LIB2_NAME}.gmt"
 OUT_DIR = NB_DIR / "benchmark_results" / f"{RUN_NAME}_modalities"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 MODEL_CACHE_DIR = NB_DIR / f".model_cache_{RUN_NAME}"          # per-run model cache (fresh train)
@@ -168,7 +169,7 @@ EXPIMAP_MASK_TERMS = [
     "HALLMARK_E2F_TARGETS", "HALLMARK_G2M_CHECKPOINT",
 ]
 EXPIMAP_SOURCE_GMT = LIB1_GMT
-EXPIMAP_MASK_GMT = NB_DIR / f"{ADATA_PATH.stem}_expimap_hallmark.gmt"
+EXPIMAP_MASK_GMT = DATA_DIR / f"{ADATA_PATH.stem}_expimap_hallmark.gmt"
 EXPIMAP_N_EPOCHS = 400
 EXPIMAP_ALPHA = 0.7
 EXPIMAP_ALPHA_KL = 0.5

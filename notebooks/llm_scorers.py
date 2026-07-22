@@ -21,9 +21,9 @@ Common contract::
 
     scorer.score_batch({name: [genes]}) -> {name: {"score": float, "program": str|None}}
 
-Cache key: ``(model, sha256("|".join(sorted(genes))))``. Pickle on disk.
-The cell-type context is **not** part of the key — if you change it and want
-fresh scores, delete the persona's pickle.
+Cache key: ``(model, cell_type_context, sha256("|".join(sorted(genes))))``.
+Pickle on disk. The cell-type context **is** part of the key, so re-scoring the
+same genes under a different population does not return stale scores.
 """
 
 from __future__ import annotations
@@ -158,6 +158,11 @@ class _BaseScorer:
             with self.cache_path.open("wb") as fh:
                 pickle.dump(self.cache, fh)
 
+    def _cache_key(self, genes: list[str]) -> tuple:
+        """Cache key for a gene list. Includes the cell-type context so the same
+        genes scored under a different population don't collide."""
+        return (self.model, self.cell_type_context, _gene_hash(genes))
+
     def _call_llm(self, name_to_genes: dict[str, list[str]]) -> list[dict]:
         """Return ``[{name, score, program}, ...]`` for the given lists."""
         raise NotImplementedError
@@ -170,7 +175,7 @@ class _BaseScorer:
         cached: dict[str, dict] = {}
         pending: dict[str, list[str]] = {}
         for name, genes in name_to_genes.items():
-            key = (self.model, _gene_hash(genes))
+            key = self._cache_key(genes)
             if key in self.cache:
                 cached[name] = self.cache[key]
             else:
@@ -195,7 +200,7 @@ class _BaseScorer:
                     record = {"score": float("nan"), "program": None}
                 scored[name] = record
                 if record["score"] == record["score"]:  # not NaN
-                    self.cache[(self.model, _gene_hash(genes))] = record
+                    self.cache[self._cache_key(genes)] = record
             self._save_cache()
         return scored
 
@@ -492,6 +497,527 @@ def _extract_json(text: str) -> str:
         if text.lstrip().startswith("json"):
             text = text.lstrip()[4:]
     return text.strip().rstrip("`").strip()
+
+
+# ---------------------------------------------------------------------------
+# Evidence-grounded, self-verifying agent
+# ---------------------------------------------------------------------------
+#
+# Unlike the gene-name-only scorers above, this agent is *fed the evidence*
+# (in-population co-expression, curated enrichment, embedding neighbors — built
+# by ``factor_evidence.build_factor_evidence``) and must ground its judgement in
+# it, then verifies its own claims against the data/gene-set libraries before
+# committing (cf. GeneAgent 2024; Ideker et al., Nat. Methods 2024). Returns a
+# structured verdict, not a bare 0-100 scalar.
+
+
+_VERDICT_TOOL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "id": {
+            "type": "string",
+            "description": "the factor label, echoed back EXACTLY as given",
+        },
+        "program": {
+            "type": "string",
+            "maxLength": 80,
+            "description": "2-6 word program name, or 'noise / mixed' if none",
+        },
+        "verdict": {
+            "type": "string",
+            "enum": ["single_program", "mixture", "noise"],
+            "description": "single coherent program vs a mixture of >=2 vs noise",
+        },
+        "score": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100,
+            "description": "0-100 coherence as a single program (0=random, 100=textbook)",
+        },
+        "confidence": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
+            "description": "calibrated probability a domain expert accepts the label",
+        },
+        "evidence_agreement": {
+            "type": "string",
+            "enum": ["supported", "partial", "contradicted"],
+            "description": "does the quantitative evidence back the label",
+        },
+        "supporting_genes": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "given genes that belong to the named program",
+        },
+        "contradicting_genes": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "given genes inconsistent with the named program",
+        },
+    },
+    "required": ["id", "program", "verdict", "score", "confidence", "evidence_agreement"],
+}
+
+# Batched output: one call scores many factors, returning one verdict each. Amortizes
+# the (large) per-call `claude -p` harness overhead + the scorer's fixed prefix across
+# the whole batch instead of paying it per factor.
+_VERDICT_ARRAY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdicts": {"type": "array", "items": _VERDICT_TOOL_SCHEMA},
+    },
+    "required": ["verdicts"],
+}
+
+# Every `claude -p` call disables all built-in tools: the scorer needs none (it uses
+# --json-schema structured output), and with no tools the model is forced to one-shot
+# the answer — this both shrinks the loaded context and prevents runaway agentic loops
+# (a single available tool can send the process off exploring and blow up token use).
+_CLI_DISALLOWED_TOOLS = [
+    "Bash", "BashOutput", "KillShell", "Read", "Edit", "MultiEdit", "Write",
+    "NotebookEdit", "Glob", "Grep", "Task", "TodoWrite", "WebFetch", "WebSearch",
+    "SlashCommand", "ExitPlanMode",
+]
+
+
+def _evidence_system_prompt(cell_type_context: str) -> str:
+    return (
+        "You are a rigorous single-cell biology analyst. You score how well a "
+        "latent factor's top genes form ONE coherent, interpretable biological "
+        f"program in {cell_type_context}. "
+        "You are given, per factor, the ranked top genes AND quantitative "
+        "evidence: (a) in-population co-expression (module-eigengene variance "
+        "explained and mean pairwise Spearman among the genes IN THESE CELLS), "
+        "(b) curated MSigDB gene-set enrichment, (c) gene-embedding neighbors. "
+        "Ground your judgement in this evidence — do NOT rely on gene names "
+        "alone; recognizable names with no co-expression and no enrichment are "
+        "noise. Rules: "
+        "if the genes neither co-express here (low eigengene VE, ~0 mean "
+        "Spearman) NOR enrich any curated set, call it 'noise' with confidence "
+        "< 0.2; if two or more distinct programs are present, call it 'mixture'; "
+        "reserve confidence > 0.8 and score > 80 for programs the evidence "
+        "clearly supports; a textbook module backed by strong evidence is 90+. "
+        "`confidence` in [0,1] is your calibrated probability that a domain "
+        "expert would accept the program label. `supporting_genes` are the given "
+        "genes belonging to the program; `contradicting_genes` are the "
+        "off-program ones. `evidence_agreement` states whether the quantitative "
+        "evidence supports / partially supports / contradicts your label. "
+        "Echo the factor label verbatim in `id`; never put the program name in `id`."
+    )
+
+
+class EvidenceGroundedScorer(_BaseScorer):
+    """Evidence-grounded, self-verifying factor-coherence agent.
+
+    Scored via :meth:`score_factors`, which takes evidence bundles (from
+    ``factor_evidence.build_factor_evidence``) rather than gene lists alone. Each
+    factor is scored, then — when ``verify`` is set — the verdict is checked
+    against the data/library evidence and, on a confident-but-unsupported
+    mismatch, the agent is re-prompted with a verification report and revises.
+
+    Two backends (both give the same structured verdict):
+
+    - ``backend="cli"`` (default) — shells out to the ``claude -p`` CLI, so it
+      uses the local Claude Code subscription and needs **no API key**. This is
+      the same mechanism as the legacy :class:`ClaudeCLIScorer`; model is a CLI
+      alias (``"opus"`` / ``"sonnet"`` / ``"haiku"``).
+    - ``backend="api"`` — direct Anthropic API (needs ``ANTHROPIC_API_KEY``);
+      model is a full id (e.g. ``"claude-opus-4-8"``), supports prompt caching.
+
+    Cache key folds in the model, cell-type context, gene hash, an evidence
+    digest, and the ``verify`` flag, so changing any of them re-scores.
+    """
+
+    def __init__(
+        self,
+        model: str | None = None,
+        cache_path: Path | str | None = None,
+        cell_type_context: str = DEFAULT_CELL_TYPE_CONTEXT,
+        verify: bool = True,
+        backend: str = "cli",
+        cwd: str = "/tmp",
+        thinking_budget: int | None = None,
+        timeout: int = 300,
+        max_tokens: int = 8192,
+        max_workers: int = 8,
+        batch_size: int = 10,
+    ):
+        if backend not in ("cli", "api"):
+            raise ValueError(f"backend must be 'cli' or 'api', got {backend!r}")
+        if model is None:
+            model = "opus" if backend == "cli" else "claude-opus-4-8"
+        super().__init__(model, cache_path, cell_type_context, timeout)
+        self.verify = verify
+        self.backend = backend
+        self.cwd = cwd
+        self.thinking_budget = thinking_budget
+        self.max_tokens = max_tokens
+        self.max_workers = max(1, int(max_workers))
+        self.batch_size = max(1, int(batch_size))
+        self._client = None
+        if backend == "api":
+            try:
+                import anthropic
+            except ImportError as exc:
+                raise ImportError(
+                    "EvidenceGroundedScorer(backend='api') requires `anthropic` "
+                    "(pip install 'anthropic>=0.40'); use backend='cli' for the "
+                    "no-API-key path."
+                ) from exc
+            if not os.environ.get("ANTHROPIC_API_KEY"):
+                raise RuntimeError(
+                    "ANTHROPIC_API_KEY is not set. Export it, or use "
+                    "backend='cli' (default) to score via the Claude Code CLI."
+                )
+            self._client = anthropic.Anthropic()
+
+    # -- prompt / call -----------------------------------------------------
+    @staticmethod
+    def _user_prompt(label, genes, evidence_text, note=None):
+        parts = [
+            f"Factor label: {label}",
+            f"Top genes (ranked): {', '.join(genes)}",
+            "",
+            "Evidence:",
+            evidence_text or "  (none available)",
+        ]
+        if note:
+            parts += ["", note]
+        parts += ["", "Score this factor. Set `id` to the factor label exactly."]
+        return "\n".join(parts)
+
+    def _call_once(self, label, genes, evidence_text, note=None) -> dict:
+        if self.backend == "cli":
+            return self._call_cli(label, genes, evidence_text, note)
+        return self._call_api(label, genes, evidence_text, note)
+
+    def _cli_invoke(self, prompt: str, schema: dict) -> dict:
+        """One ``claude -p`` call returning parsed structured output (Claude Code
+        subscription; no API key). The prompt goes on stdin (not argv) so the
+        variadic ``--disallowedTools`` can't swallow it, and all tools are disabled
+        so the model one-shots the answer with a minimal context."""
+        cmd = [
+            "claude", "-p", "--model", self.model,
+            "--output-format", "json",
+            "--append-system-prompt", _evidence_system_prompt(self.cell_type_context),
+            "--json-schema", json.dumps(schema),
+            "--disallowedTools", *_CLI_DISALLOWED_TOOLS,
+        ]
+        proc = subprocess.run(cmd, cwd=self.cwd, input=prompt, capture_output=True,
+                              text=True, timeout=self.timeout)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"claude CLI exited {proc.returncode}\nSTDERR:\n{proc.stderr[:1500]}"
+            )
+        if not proc.stdout.strip():
+            raise RuntimeError(
+                f"claude CLI returned empty stdout (rc={proc.returncode}). "
+                f"STDERR:\n{proc.stderr[:1500]}"
+            )
+        envelope = json.loads(proc.stdout.strip())
+        if envelope.get("is_error"):
+            raise RuntimeError(f"claude returned error: {envelope.get('result', '')[:300]}")
+        structured = envelope.get("structured_output")
+        if structured is None:
+            structured = json.loads(_extract_json(envelope.get("result", "")))
+        return structured
+
+    def _call_cli(self, label, genes, evidence_text, note=None) -> dict:
+        """Score a single factor via the ``claude -p`` CLI."""
+        return self._cli_invoke(
+            self._user_prompt(label, genes, evidence_text, note), _VERDICT_TOOL_SCHEMA)
+
+    def _call_api(self, label, genes, evidence_text, note=None) -> dict:
+        system = [{
+            "type": "text",
+            "text": _evidence_system_prompt(self.cell_type_context),
+            "cache_control": {"type": "ephemeral"},
+        }]
+        tools = [{
+            "name": "score_factor",
+            "description": "Return the structured coherence verdict for this factor.",
+            "input_schema": _VERDICT_TOOL_SCHEMA,
+            "cache_control": {"type": "ephemeral"},
+        }]
+        kwargs = dict(
+            model=self.model,
+            max_tokens=self.max_tokens,
+            system=system,
+            tools=tools,
+            tool_choice={"type": "tool", "name": "score_factor"},
+            messages=[{
+                "role": "user",
+                "content": self._user_prompt(label, genes, evidence_text, note),
+            }],
+            timeout=self.timeout,
+        )
+        if self.thinking_budget:
+            kwargs["thinking"] = {"type": "enabled", "budget_tokens": self.thinking_budget}
+            kwargs["tool_choice"] = {"type": "auto"}
+        resp = self._client.messages.create(**kwargs)
+        for block in resp.content:
+            if getattr(block, "type", None) == "tool_use" and block.name == "score_factor":
+                payload = block.input
+                if isinstance(payload, str):
+                    payload = json.loads(payload)
+                return payload
+        raise RuntimeError(
+            f"EvidenceGroundedScorer: no score_factor tool_use "
+            f"(stop_reason={resp.stop_reason})"
+        )
+
+    # -- batched call (many factors per LLM call) --------------------------
+    @staticmethod
+    def _batch_user_prompt(items: list[dict]) -> str:
+        """One prompt scoring many factors. ``items`` = list of
+        ``{label, genes, ev_text, note?}``."""
+        parts = [
+            f"Score the following {len(items)} latent factors for biological "
+            "coherence as single expression programs. Apply the SAME strict "
+            "standard to every factor. For EACH factor, return exactly one verdict "
+            "object and set its `id` to that factor's label EXACTLY as given."
+        ]
+        for it in items:
+            parts += [
+                "",
+                f"=== Factor {it['label']} ===",
+                f"Top genes (ranked): {', '.join(it['genes'])}",
+                "Evidence:",
+                it.get("ev_text") or "  (none available)",
+            ]
+            if it.get("note"):
+                parts.append(it["note"])
+        parts += ["", f"Return exactly {len(items)} verdicts in `verdicts`, one per "
+                  "factor, each `id` echoing the corresponding factor label above."]
+        return "\n".join(parts)
+
+    @staticmethod
+    def _match_verdicts(labels, verdicts) -> dict[str, dict]:
+        """Map each requested label -> verdict dict. Match by `id`; positional
+        fallback when counts align. Missing labels are left absent (the caller
+        supplies a NaN fallback)."""
+        labels = [str(x) for x in labels]
+        label_set = set(labels)
+        entries = [v for v in (verdicts or []) if isinstance(v, dict)]
+        out: dict[str, dict] = {}
+        used = [False] * len(entries)
+        for i, e in enumerate(entries):
+            eid = str(e.get("id", "")).strip()
+            if eid in label_set and eid not in out:
+                out[eid] = e
+                used[i] = True
+        missing = [x for x in labels if x not in out]
+        leftover = [e for i, e in enumerate(entries) if not used[i]]
+        if missing and len(missing) == len(leftover):
+            for x, e in zip(missing, leftover):
+                out[x] = e
+        return out
+
+    def _call_batch(self, items: list[dict]) -> list[dict]:
+        """Score a batch of factors in ONE LLM call; returns the raw verdict list."""
+        if self.backend == "cli":
+            structured = self._cli_invoke(
+                self._batch_user_prompt(items), _VERDICT_ARRAY_SCHEMA)
+        else:
+            structured = self._call_api_batch(items)
+        if isinstance(structured, dict):
+            return structured.get("verdicts", []) or []
+        return structured or []
+
+    def _call_api_batch(self, items: list[dict]) -> dict:
+        system = [{
+            "type": "text",
+            "text": _evidence_system_prompt(self.cell_type_context),
+            "cache_control": {"type": "ephemeral"},
+        }]
+        tools = [{
+            "name": "score_factors",
+            "description": "Return one structured coherence verdict per factor.",
+            "input_schema": _VERDICT_ARRAY_SCHEMA,
+            "cache_control": {"type": "ephemeral"},
+        }]
+        kwargs = dict(
+            model=self.model, max_tokens=self.max_tokens, system=system, tools=tools,
+            tool_choice={"type": "tool", "name": "score_factors"},
+            messages=[{"role": "user", "content": self._batch_user_prompt(items)}],
+            timeout=self.timeout,
+        )
+        if self.thinking_budget:
+            kwargs["thinking"] = {"type": "enabled", "budget_tokens": self.thinking_budget}
+            kwargs["tool_choice"] = {"type": "auto"}
+        resp = self._client.messages.create(**kwargs)
+        for block in resp.content:
+            if getattr(block, "type", None) == "tool_use" and block.name == "score_factors":
+                payload = block.input
+                if isinstance(payload, str):
+                    payload = json.loads(payload)
+                return payload
+        raise RuntimeError(
+            f"EvidenceGroundedScorer: no score_factors tool_use "
+            f"(stop_reason={resp.stop_reason})"
+        )
+
+    def _nan_verdict(self, label) -> dict:
+        return {"id": label, "program": None, "verdict": "noise",
+                "score": float("nan"), "confidence": float("nan"),
+                "evidence_agreement": None, "verified": bool(self.verify),
+                "revised": False}
+
+    # -- deterministic verification ---------------------------------------
+    @staticmethod
+    def _mismatch(evidence: dict, verdict: dict):
+        """Return a verification note if the verdict is confident but the
+        evidence (co-expression + best curated overlap) doesn't back it, else None."""
+        ce = evidence.get("coexpression", {})
+        ve = ce.get("eigengene_ve")
+        rho = ce.get("mean_spearman")
+        best = evidence.get("best_set_overlap")
+        conf = verdict.get("confidence")
+        weak_coexpr = (ve is not None and ve == ve and ve < 0.25) and (
+            rho is None or rho != rho or rho < 0.1)
+        frac = (best or {}).get("overlap_frac", 0.0)
+        weak_curated = frac < 0.25
+        if conf is not None and conf >= 0.7 and weak_coexpr and weak_curated:
+            best_txt = (f"{best['gene_set']} (overlap {best['overlap']}/{best['set_size']})"
+                        if best else "no curated set")
+            return (
+                "VERIFICATION — reconcile before finalizing: you named "
+                f"'{verdict.get('program')}' at confidence {conf:.2f}, but in "
+                f"these cells the genes barely co-express (eigengene_VE="
+                f"{ve:.2f}, mean_Spearman={rho if rho == rho else float('nan'):+.2f}) "
+                f"and their best curated match is weak ({best_txt}, "
+                f"{frac:.0%} of the genes). If the data do not support a single "
+                "coherent program, lower confidence, set verdict to 'mixture' or "
+                "'noise', and set evidence_agreement to 'partial' or 'contradicted'."
+            )
+        return None
+
+    # -- public entry point ------------------------------------------------
+    def _cache_key(self, genes, evidence_digest=""):
+        return (self.model, self.cell_type_context, _gene_hash(genes),
+                evidence_digest, bool(self.verify))
+
+    @staticmethod
+    def _evidence_digest(evidence: dict) -> str:
+        ce = evidence.get("coexpression", {})
+        best = evidence.get("best_set_overlap") or {}
+        te = evidence.get("top_enriched") or []
+        parts = [
+            f"ve={round(ce.get('eigengene_ve', float('nan')), 3)}",
+            f"rho={round(ce.get('mean_spearman', float('nan')), 3)}",
+            f"best={best.get('gene_set', '')}:{round(best.get('overlap_frac', 0.0), 3)}",
+            "enr=" + ",".join(f"{r['gene_set']}:{round(r['ER'], 2)}" for r in te),
+        ]
+        return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+    def score_factors(self, factor_to_payload: dict[str, dict]) -> dict[str, dict]:
+        """Score factors from evidence bundles.
+
+        ``factor_to_payload`` maps ``label -> {"genes": [...], "evidence": {...}}``
+        where ``evidence`` is a ``factor_evidence.build_factor_evidence`` bundle
+        (or ``{}``). Returns ``{label: verdict-dict}`` with the tool-schema fields
+        plus ``verified`` and ``revised`` flags.
+        """
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        from factor_evidence import format_evidence
+
+        out: dict[str, dict] = {}
+        pending: list[dict] = []  # {label, genes, evidence, ev_text, key}
+        for label, payload in factor_to_payload.items():
+            genes = list(payload.get("genes", []))
+            evidence = payload.get("evidence", {}) or {}
+            key = self._cache_key(genes, self._evidence_digest(evidence))
+            if key in self.cache:
+                out[label] = self.cache[key]
+                continue
+            ev_text = format_evidence(evidence) if evidence else ""
+            pending.append({"label": label, "genes": genes, "evidence": evidence,
+                            "ev_text": ev_text, "key": key})
+        if not pending:
+            return out
+
+        # Many factors per LLM call: the dominant cost is the fixed per-call harness
+        # overhead (a fresh `claude -p` reloads the whole system prompt + tool schemas),
+        # so batching ~batch_size factors amortizes it. Batches run concurrently; the
+        # verify re-score is itself batched (one extra call per batch, not per factor).
+        batches = [pending[i:i + self.batch_size]
+                   for i in range(0, len(pending), self.batch_size)]
+        workers = min(self.max_workers, len(batches))
+        dirty = False
+        print(f"  EvidenceGroundedScorer({self.model}): scoring {len(pending)} factors "
+              f"in {len(batches)} batch(es) of <= {self.batch_size} ({workers}-way)...")
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(self._score_batch, b) for b in batches]
+            for done, fut in enumerate(as_completed(futs), 1):
+                for label, key, verdict in fut.result():
+                    out[label] = verdict
+                    sc = verdict.get("score")
+                    if isinstance(sc, (int, float)) and sc == sc:  # cache non-NaN only
+                        self.cache[key] = verdict
+                        dirty = True
+                if dirty:  # save after each batch — survives Ctrl-C
+                    self._save_cache()
+                print(f"    {done}/{len(batches)} batches done", end="\r", flush=True)
+        print()
+        return out
+
+    def _score_batch(self, batch: list[dict]) -> list[tuple]:
+        """Score one batch (one LLM call) + a batched verify re-score for any
+        confident-but-unsupported verdicts. Returns ``[(label, key, verdict), ...]``."""
+        labels = [it["label"] for it in batch]
+        items = [{"label": it["label"], "genes": it["genes"], "ev_text": it["ev_text"]}
+                 for it in batch]
+        try:
+            by_label = self._match_verdicts(labels, self._call_batch(items))
+        except Exception as exc:
+            print(f"  ! EvidenceGroundedScorer({self.model}): batch failed: {exc}")
+            by_label = {}
+
+        results: list[tuple] = []
+        reverify: list[tuple] = []  # (item, note) for confident-but-unsupported factors
+        for it in batch:
+            verdict = by_label.get(it["label"])
+            if not isinstance(verdict, dict) or not isinstance(verdict.get("score"), (int, float)):
+                results.append((it["label"], it["key"], self._nan_verdict(it["label"])))
+                continue
+            verdict.setdefault("id", it["label"])
+            verdict["verified"] = bool(self.verify)
+            verdict["revised"] = False
+            note = self._mismatch(it["evidence"], verdict) if self.verify else None
+            if note is not None:
+                reverify.append((it, note))
+                continue
+            verdict.setdefault("evidence_agreement",
+                               "contradicted" if self._mismatch(it["evidence"], verdict)
+                               else "supported")
+            results.append((it["label"], it["key"], verdict))
+
+        if reverify:
+            items2 = [{"label": it["label"], "genes": it["genes"],
+                       "ev_text": it["ev_text"], "note": note} for it, note in reverify]
+            try:
+                v2 = self._match_verdicts([it["label"] for it, _ in reverify],
+                                          self._call_batch(items2))
+            except Exception as exc:
+                print(f"  ! EvidenceGroundedScorer({self.model}): verify batch failed: {exc}")
+                v2 = {}
+            for it, _ in reverify:
+                verdict = v2.get(it["label"])
+                if not isinstance(verdict, dict) or not isinstance(verdict.get("score"), (int, float)):
+                    verdict = by_label.get(it["label"]) or self._nan_verdict(it["label"])
+                    revised = False
+                else:
+                    revised = True
+                verdict.setdefault("id", it["label"])
+                verdict["verified"] = True
+                verdict["revised"] = revised
+                verdict.setdefault("evidence_agreement",
+                                   "contradicted" if self._mismatch(it["evidence"], verdict)
+                                   else "supported")
+                results.append((it["label"], it["key"], verdict))
+        return results
 
 
 # ---------------------------------------------------------------------------
