@@ -34,15 +34,11 @@ __pycache__/
 # notebooks/: track code (.ipynb/.py/.md/.sh), ignore data & heavy artifacts
 notebooks/benchmark_results/
 notebooks/.model_cache*/
+notebooks/cache/
 notebooks/**/figures/
 notebooks/**/logs/
 notebooks/**/__pycache__/
 notebooks/**/.ipynb_checkpoints/
-notebooks/MF/jobs/
-notebooks/MF/data/
-notebooks/MF/models/
-notebooks/MF/tables/
-notebooks/MF/benchmark_results/
 notebooks/**/data/
 notebooks/**/models/
 

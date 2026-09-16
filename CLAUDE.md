@@ -3,8 +3,8 @@
 Fork of `scvi-tools` adding **SemanticSCVI**: linear VAE with positive-weight decoder + gene-embedding semantic loss. NMF-like factor model with biological priors.
 
 - Analysis: `notebooks/`. Library: `src/scvi/`.
-- Two parallel workflows: **immune four-way benchmark** (SemanticSCVI vs LDVAE+/scHPF/cNMF) and **MF CTCL atlas** (MRVI).
-- Progress: log significant changes/additions to Notion per the protocol in root `../.claude/CLAUDE.md` (MF subdir → mf-ctcl page; rest → scvi-semantic page).
+- One workflow here: the **immune four-way benchmark** (SemanticSCVI vs LDVAE+/scHPF/cNMF). The MF CTCL atlas moved out to `../MF/` on 2026-09-16.
+- Progress: log significant changes/additions to Notion per the protocol in root `../.claude/CLAUDE.md` (→ scvi-semantic page).
 
 ## Where things live
 
@@ -15,7 +15,6 @@ Fork of `scvi-tools` adding **SemanticSCVI**: linear VAE with positive-weight de
 - `notebooks/benchmark_helpers.py` — semantic-map builders (`build_geneformer_semantic_map`, `get_or_build_genept_map`), `train_or_load_*` caching wrappers (incl. `train_or_load_semantic_scviva`), `_ScviAdapter` (UUID collision fix), `_SemanticScvivaAdapter`, `NMFWrapper`, `plot_training_curves`, `build_report`
 - `notebooks/llm_scorers.py` — `ClaudeCLIScorer`, sha256-keyed disk cache
 - `notebooks/train_schpf.py` — scHPF baseline wrapper
-- `notebooks/MF/` — CTCL atlas (MRVI, inferCNV); see `MF/CTCL_atlas_*.md`
 
 ## Datasets (in `notebooks/`)
 
@@ -49,9 +48,12 @@ Results: `notebooks/benchmark_results/<task>_four_way[_genept|_sweep]/`.
 - Positive-weight decoder (softplus); effective loadings = `W_raw × (γ / σ_BN)`
 - Touch `_semantic_scvi.py` / `SemanticLDVAE` directly before changing training/loss internals — don't infer from notebooks.
 
-## MF folder
+## MF folder — moved out
 
-MF = **Mycosis Fungoides / CTCL atlas** (Li et al. 2024, ~420k cells, 36 donors, scRNA + Visium). Uses **MRVI** (`scvi.external.MRVI`), **not** SemanticSCVI. Long DE/training via `MF/jobs/*.sh` (bsub, ~200 GB RAM). Specs in `MF/CTCL_atlas_download_and_preliminary_analysis.md` and `MF/CTCL_atlas_notebook_replication_spec.md`.
+The CTCL / Mycosis Fungoides atlas left this repo on 2026-09-16 and lives at `../MF/` with its
+own repo (`github.com/zhsegal/MF`). It uses MRVI, not SemanticSCVI. The only remaining tie is
+`MF/helpers/delta_axis_helpers.py`, which imports `_pert_utils`, `benchmark_modalities` and
+`factor_evidence` from `notebooks/` here — keep those three importable, or MF sets `SCVI_NB_DIR`.
 
 ## Execution
 
