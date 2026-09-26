@@ -1,7 +1,14 @@
-"""Batched LLM scoring of gene lists for ``SemanticBenchmark``.
+"""Batched LLM scoring of gene lists / latent factors.
 
-Three scorers, all sharing the same interface so they're interchangeable in
-``benchmarking.SemanticBenchmark._score_*_llm``:
+:class:`FactorQualityScorer` is the modality-6 judge: an evidence-grounded
+**0-10 biology-quality** score per factor (10 = textbook single program, 5 =
+mixture, 0 = garbage), one LLM call per batch of factors. It takes evidence
+bundles, not bare gene lists — see :meth:`FactorQualityScorer.score_factors` and
+``benchmark_modalities.score_factor_quality``.
+
+The three scorers below are the older 0-100 gene-list judges, all sharing the
+same interface so they're interchangeable in the retired
+``archive/benchmarking.py::SemanticBenchmark._score_*_llm``:
 
 - ``ClaudeAPIScorer``  — direct Anthropic API call, tool-use structured output,
   prompt caching. Default model: ``claude-opus-4-7``.
@@ -155,8 +162,13 @@ class _BaseScorer:
     def _save_cache(self) -> None:
         if self.cache_path:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.cache_path.open("wb") as fh:
+            # atomic: batch jobs share this file, and an in-place "wb" lets a concurrent reader see
+            # it truncated. Concurrent writers can still drop each other's new entries (they are
+            # simply re-scored next time), but the file is never half-written.
+            tmp = self.cache_path.with_name(f"{self.cache_path.name}.{os.getpid()}.tmp")
+            with tmp.open("wb") as fh:
                 pickle.dump(self.cache, fh)
+            os.replace(tmp, self.cache_path)
 
     def _cache_key(self, genes: list[str]) -> tuple:
         """Cache key for a gene list. Includes the cell-type context so the same
@@ -500,133 +512,106 @@ def _extract_json(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Evidence-grounded, self-verifying agent
+# Factor biology-quality judge (modality 6)
 # ---------------------------------------------------------------------------
 #
-# Unlike the gene-name-only scorers above, this agent is *fed the evidence*
-# (in-population co-expression, curated enrichment, embedding neighbors — built
-# by ``factor_evidence.build_factor_evidence``) and must ground its judgement in
-# it, then verifies its own claims against the data/gene-set libraries before
-# committing (cf. GeneAgent 2024; Ideker et al., Nat. Methods 2024). Returns a
-# structured verdict, not a bare 0-100 scalar.
+# One integer 0-10 per factor: how well its top genes read as ONE coherent
+# biological program. Unlike the gene-name-only scorers above, the judge is *fed
+# the evidence* (in-population co-expression, curated enrichment, embedding
+# compactness — built by ``factor_evidence.build_factor_evidence``) and must
+# ground the score in it. Single pass, no self-verification round: a whole batch
+# of factors is scored in ONE call, because the dominant token cost is the fixed
+# per-call prefix (the `claude -p` harness reloads its system prompt every time),
+# not the ~200-token per-factor payload.
 
+QUALITY_RUBRIC_VERSION = "q10-v1"  # folded into the cache key; bump on rubric change
 
-_VERDICT_TOOL_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "id": {
-            "type": "string",
-            "description": "the factor label, echoed back EXACTLY as given",
-        },
-        "program": {
-            "type": "string",
-            "maxLength": 80,
-            "description": "2-6 word program name, or 'noise / mixed' if none",
-        },
-        "verdict": {
-            "type": "string",
-            "enum": ["single_program", "mixture", "noise"],
-            "description": "single coherent program vs a mixture of >=2 vs noise",
-        },
-        "score": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 100,
-            "description": "0-100 coherence as a single program (0=random, 100=textbook)",
-        },
-        "confidence": {
-            "type": "number",
-            "minimum": 0.0,
-            "maximum": 1.0,
-            "description": "calibrated probability a domain expert accepts the label",
-        },
-        "evidence_agreement": {
-            "type": "string",
-            "enum": ["supported", "partial", "contradicted"],
-            "description": "does the quantitative evidence back the label",
-        },
-        "supporting_genes": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "given genes that belong to the named program",
-        },
-        "contradicting_genes": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "given genes inconsistent with the named program",
-        },
-    },
-    "required": ["id", "program", "verdict", "score", "confidence", "evidence_agreement"],
-}
-
-# Batched output: one call scores many factors, returning one verdict each. Amortizes
-# the (large) per-call `claude -p` harness overhead + the scorer's fixed prefix across
-# the whole batch instead of paying it per factor.
-_VERDICT_ARRAY_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "verdicts": {"type": "array", "items": _VERDICT_TOOL_SCHEMA},
-    },
-    "required": ["verdicts"],
-}
-
-# Every `claude -p` call disables all built-in tools: the scorer needs none (it uses
-# --json-schema structured output), and with no tools the model is forced to one-shot
-# the answer — this both shrinks the loaded context and prevents runaway agentic loops
-# (a single available tool can send the process off exploring and blow up token use).
 _CLI_DISALLOWED_TOOLS = [
     "Bash", "BashOutput", "KillShell", "Read", "Edit", "MultiEdit", "Write",
     "NotebookEdit", "Glob", "Grep", "Task", "TodoWrite", "WebFetch", "WebSearch",
     "SlashCommand", "ExitPlanMode",
 ]
 
+_QUALITY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "id": {
+            "type": "string",
+            "description": "the factor label, echoed back EXACTLY as given",
+        },
+        "quality": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10,
+            "description": "0-10 biological quality (10=textbook program, 5=mixture, 0=garbage)",
+        },
+        "program": {
+            "type": "string",
+            "maxLength": 60,
+            "description": "2-6 word program name, or 'none / random'",
+        },
+        "reason": {
+            "type": "string",
+            "maxLength": 160,
+            "description": "at most 15 words, citing the evidence (co-expression VE / enrichment)",
+        },
+    },
+    "required": ["id", "quality", "program", "reason"],
+}
 
-def _evidence_system_prompt(cell_type_context: str) -> str:
+# One call scores many factors: amortizes the fixed per-call prefix over the batch.
+_QUALITY_ARRAY_SCHEMA = {
+    "type": "object",
+    "properties": {"scores": {"type": "array", "items": _QUALITY_SCHEMA}},
+    "required": ["scores"],
+}
+
+
+def _quality_system_prompt(cell_type_context: str) -> str:
     return (
-        "You are a rigorous single-cell biology analyst. You score how well a "
-        "latent factor's top genes form ONE coherent, interpretable biological "
-        f"program in {cell_type_context}. "
-        "You are given, per factor, the ranked top genes AND quantitative "
-        "evidence: (a) in-population co-expression (module-eigengene variance "
-        "explained and mean pairwise Spearman among the genes IN THESE CELLS), "
-        "(b) curated MSigDB gene-set enrichment, (c) gene-embedding neighbors. "
-        "Ground your judgement in this evidence — do NOT rely on gene names "
-        "alone; recognizable names with no co-expression and no enrichment are "
-        "noise. Rules: "
-        "if the genes neither co-express here (low eigengene VE, ~0 mean "
-        "Spearman) NOR enrich any curated set, call it 'noise' with confidence "
-        "< 0.2; if two or more distinct programs are present, call it 'mixture'; "
-        "reserve confidence > 0.8 and score > 80 for programs the evidence "
-        "clearly supports; a textbook module backed by strong evidence is 90+. "
-        "`confidence` in [0,1] is your calibrated probability that a domain "
-        "expert would accept the program label. `supporting_genes` are the given "
-        "genes belonging to the program; `contradicting_genes` are the "
-        "off-program ones. `evidence_agreement` states whether the quantitative "
-        "evidence supports / partially supports / contradicts your label. "
-        "Echo the factor label verbatim in `id`; never put the program name in `id`."
+        "You are a rigorous single-cell biology analyst. For each latent factor you score, as an "
+        "integer 0-10, how well its top genes form ONE coherent, interpretable biological program "
+        f"in {cell_type_context}. "
+        "You are given, per factor, the ranked top genes AND quantitative evidence: (a) "
+        "in-population co-expression (module-eigengene variance explained and mean pairwise "
+        "Spearman among the genes IN THESE CELLS), (b) curated MSigDB gene-set enrichment, "
+        "(c) gene-embedding compactness. Ground the score in this evidence — do NOT rely on gene "
+        "names alone; recognizable names with no co-expression and no enrichment are noise. "
+        "Rubric: "
+        "10 = textbook single program (canonical type-I IFN, OXPHOS, G2/M, cytotoxic effector), "
+        "strongly co-expressed here AND enriched; "
+        "8-9 = clear single program, a few off-program genes; "
+        "6-7 = recognizable program but diluted, or the evidence only partly supports it; "
+        "5 = medium — two programs mixed, or a plausible name the data support weakly; "
+        "3-4 = mostly incoherent, only a small nameable core; "
+        "1-2 = no program — the genes neither co-express here nor enrich any curated set; "
+        "0 = random garbage. "
+        "Be strict and apply the identical standard to every factor; most automatically extracted "
+        "factors land in 4-7. "
+        "`program` is a 2-6 word name ('cytotoxic effector', 'type-I interferon signature', "
+        "'cell cycle G2/M') or 'none / random'. `reason` is at most 15 words and must cite the "
+        "evidence. Echo the factor label verbatim in `id`; never put the program name in `id`."
     )
 
 
-class EvidenceGroundedScorer(_BaseScorer):
-    """Evidence-grounded, self-verifying factor-coherence agent.
+class FactorQualityScorer(_BaseScorer):
+    """Evidence-grounded 0-10 biology-quality judge for latent factors.
 
     Scored via :meth:`score_factors`, which takes evidence bundles (from
-    ``factor_evidence.build_factor_evidence``) rather than gene lists alone. Each
-    factor is scored, then — when ``verify`` is set — the verdict is checked
-    against the data/library evidence and, on a confident-but-unsupported
-    mismatch, the agent is re-prompted with a verification report and revises.
+    ``factor_evidence.build_factor_evidence``) rather than gene lists alone, and
+    returns ``{label: {"quality": int|nan, "program": str|None, "reason": str|None}}``.
 
-    Two backends (both give the same structured verdict):
+    Two backends (identical output):
 
     - ``backend="cli"`` (default) — shells out to the ``claude -p`` CLI, so it
-      uses the local Claude Code subscription and needs **no API key**. This is
-      the same mechanism as the legacy :class:`ClaudeCLIScorer`; model is a CLI
-      alias (``"opus"`` / ``"sonnet"`` / ``"haiku"``).
+      uses the local Claude Code subscription and needs **no API key**; model is
+      a CLI alias (``"sonnet"`` / ``"opus"`` / ``"haiku"``).
     - ``backend="api"`` — direct Anthropic API (needs ``ANTHROPIC_API_KEY``);
-      model is a full id (e.g. ``"claude-opus-4-8"``), supports prompt caching.
+      model is a full id (e.g. ``"claude-sonnet-5"``), with prompt caching.
 
     Cache key folds in the model, cell-type context, gene hash, an evidence
-    digest, and the ``verify`` flag, so changing any of them re-scores.
+    digest, and :data:`QUALITY_RUBRIC_VERSION`, so 0-100-era pickles can never be
+    read back on the 0-10 scale.
     """
 
     def __init__(
@@ -634,34 +619,38 @@ class EvidenceGroundedScorer(_BaseScorer):
         model: str | None = None,
         cache_path: Path | str | None = None,
         cell_type_context: str = DEFAULT_CELL_TYPE_CONTEXT,
-        verify: bool = True,
         backend: str = "cli",
         cwd: str = "/tmp",
         thinking_budget: int | None = None,
-        timeout: int = 300,
-        max_tokens: int = 8192,
-        max_workers: int = 8,
-        batch_size: int = 10,
+        timeout: int = 600,
+        max_tokens: int = 2048,
+        max_workers: int = 4,
+        batch_size: int = 20,
+        list_variant: str = "",
     ):
         if backend not in ("cli", "api"):
             raise ValueError(f"backend must be 'cli' or 'api', got {backend!r}")
         if model is None:
-            model = "opus" if backend == "cli" else "claude-opus-4-8"
+            model = "sonnet" if backend == "cli" else "claude-sonnet-5"
         super().__init__(model, cache_path, cell_type_context, timeout)
-        self.verify = verify
         self.backend = backend
         self.cwd = cwd
         self.thinking_budget = thinking_budget
         self.max_tokens = max_tokens
         self.max_workers = max(1, int(max_workers))
         self.batch_size = max(1, int(batch_size))
+        # How the gene list was ranked ("" = raw loadings, "specificity" = per-gene z across
+        # factors). Folded into the cache key: the key hashes the SORTED gene set, so without this
+        # a re-ranked list that happens to hold the same 30 genes would reuse a score the judge
+        # produced from a different ranking — and the prompt does send the ranking.
+        self.list_variant = str(list_variant or "")
         self._client = None
         if backend == "api":
             try:
                 import anthropic
             except ImportError as exc:
                 raise ImportError(
-                    "EvidenceGroundedScorer(backend='api') requires `anthropic` "
+                    "FactorQualityScorer(backend='api') requires `anthropic` "
                     "(pip install 'anthropic>=0.40'); use backend='cli' for the "
                     "no-API-key path."
                 ) from exc
@@ -674,23 +663,25 @@ class EvidenceGroundedScorer(_BaseScorer):
 
     # -- prompt / call -----------------------------------------------------
     @staticmethod
-    def _user_prompt(label, genes, evidence_text, note=None):
+    def _batch_user_prompt(items: list[dict]) -> str:
+        """One prompt scoring many factors. ``items`` = ``{label, genes, ev_text}``."""
         parts = [
-            f"Factor label: {label}",
-            f"Top genes (ranked): {', '.join(genes)}",
-            "",
-            "Evidence:",
-            evidence_text or "  (none available)",
+            f"Score the following {len(items)} latent factors 0-10 for biological quality as "
+            "single expression programs. Apply the SAME strict standard to every factor. For "
+            "EACH factor return exactly one object with `id` set to that factor's label EXACTLY "
+            "as given."
         ]
-        if note:
-            parts += ["", note]
-        parts += ["", "Score this factor. Set `id` to the factor label exactly."]
+        for it in items:
+            parts += [
+                "",
+                f"=== Factor {it['label']} ===",
+                f"Top genes (ranked): {', '.join(it['genes'])}",
+                "Evidence:",
+                it.get("ev_text") or "  (none available)",
+            ]
+        parts += ["", f"Return exactly {len(items)} objects in `scores`, one per factor, each "
+                  "`id` echoing the corresponding factor label above."]
         return "\n".join(parts)
-
-    def _call_once(self, label, genes, evidence_text, note=None) -> dict:
-        if self.backend == "cli":
-            return self._call_cli(label, genes, evidence_text, note)
-        return self._call_api(label, genes, evidence_text, note)
 
     def _cli_invoke(self, prompt: str, schema: dict) -> dict:
         """One ``claude -p`` call returning parsed structured output (Claude Code
@@ -700,7 +691,7 @@ class EvidenceGroundedScorer(_BaseScorer):
         cmd = [
             "claude", "-p", "--model", self.model,
             "--output-format", "json",
-            "--append-system-prompt", _evidence_system_prompt(self.cell_type_context),
+            "--append-system-prompt", _quality_system_prompt(self.cell_type_context),
             "--json-schema", json.dumps(schema),
             "--disallowedTools", *_CLI_DISALLOWED_TOOLS,
         ]
@@ -723,118 +714,27 @@ class EvidenceGroundedScorer(_BaseScorer):
             structured = json.loads(_extract_json(envelope.get("result", "")))
         return structured
 
-    def _call_cli(self, label, genes, evidence_text, note=None) -> dict:
-        """Score a single factor via the ``claude -p`` CLI."""
-        return self._cli_invoke(
-            self._user_prompt(label, genes, evidence_text, note), _VERDICT_TOOL_SCHEMA)
-
-    def _call_api(self, label, genes, evidence_text, note=None) -> dict:
-        system = [{
-            "type": "text",
-            "text": _evidence_system_prompt(self.cell_type_context),
-            "cache_control": {"type": "ephemeral"},
-        }]
-        tools = [{
-            "name": "score_factor",
-            "description": "Return the structured coherence verdict for this factor.",
-            "input_schema": _VERDICT_TOOL_SCHEMA,
-            "cache_control": {"type": "ephemeral"},
-        }]
-        kwargs = dict(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            system=system,
-            tools=tools,
-            tool_choice={"type": "tool", "name": "score_factor"},
-            messages=[{
-                "role": "user",
-                "content": self._user_prompt(label, genes, evidence_text, note),
-            }],
-            timeout=self.timeout,
-        )
-        if self.thinking_budget:
-            kwargs["thinking"] = {"type": "enabled", "budget_tokens": self.thinking_budget}
-            kwargs["tool_choice"] = {"type": "auto"}
-        resp = self._client.messages.create(**kwargs)
-        for block in resp.content:
-            if getattr(block, "type", None) == "tool_use" and block.name == "score_factor":
-                payload = block.input
-                if isinstance(payload, str):
-                    payload = json.loads(payload)
-                return payload
-        raise RuntimeError(
-            f"EvidenceGroundedScorer: no score_factor tool_use "
-            f"(stop_reason={resp.stop_reason})"
-        )
-
-    # -- batched call (many factors per LLM call) --------------------------
-    @staticmethod
-    def _batch_user_prompt(items: list[dict]) -> str:
-        """One prompt scoring many factors. ``items`` = list of
-        ``{label, genes, ev_text, note?}``."""
-        parts = [
-            f"Score the following {len(items)} latent factors for biological "
-            "coherence as single expression programs. Apply the SAME strict "
-            "standard to every factor. For EACH factor, return exactly one verdict "
-            "object and set its `id` to that factor's label EXACTLY as given."
-        ]
-        for it in items:
-            parts += [
-                "",
-                f"=== Factor {it['label']} ===",
-                f"Top genes (ranked): {', '.join(it['genes'])}",
-                "Evidence:",
-                it.get("ev_text") or "  (none available)",
-            ]
-            if it.get("note"):
-                parts.append(it["note"])
-        parts += ["", f"Return exactly {len(items)} verdicts in `verdicts`, one per "
-                  "factor, each `id` echoing the corresponding factor label above."]
-        return "\n".join(parts)
-
-    @staticmethod
-    def _match_verdicts(labels, verdicts) -> dict[str, dict]:
-        """Map each requested label -> verdict dict. Match by `id`; positional
-        fallback when counts align. Missing labels are left absent (the caller
-        supplies a NaN fallback)."""
-        labels = [str(x) for x in labels]
-        label_set = set(labels)
-        entries = [v for v in (verdicts or []) if isinstance(v, dict)]
-        out: dict[str, dict] = {}
-        used = [False] * len(entries)
-        for i, e in enumerate(entries):
-            eid = str(e.get("id", "")).strip()
-            if eid in label_set and eid not in out:
-                out[eid] = e
-                used[i] = True
-        missing = [x for x in labels if x not in out]
-        leftover = [e for i, e in enumerate(entries) if not used[i]]
-        if missing and len(missing) == len(leftover):
-            for x, e in zip(missing, leftover):
-                out[x] = e
-        return out
-
     def _call_batch(self, items: list[dict]) -> list[dict]:
-        """Score a batch of factors in ONE LLM call; returns the raw verdict list."""
+        """Score a batch of factors in ONE LLM call; returns the raw score list."""
         if self.backend == "cli":
             structured = self._cli_invoke(
-                self._batch_user_prompt(items), _VERDICT_ARRAY_SCHEMA)
+                self._batch_user_prompt(items), _QUALITY_ARRAY_SCHEMA)
         else:
             structured = self._call_api_batch(items)
         if isinstance(structured, dict):
-            return structured.get("verdicts", []) or []
+            return structured.get("scores", []) or []
         return structured or []
 
     def _call_api_batch(self, items: list[dict]) -> dict:
         system = [{
             "type": "text",
-            "text": _evidence_system_prompt(self.cell_type_context),
+            "text": _quality_system_prompt(self.cell_type_context),
             "cache_control": {"type": "ephemeral"},
         }]
         tools = [{
             "name": "score_factors",
-            "description": "Return one structured coherence verdict per factor.",
-            "input_schema": _VERDICT_ARRAY_SCHEMA,
+            "description": "Return one 0-10 quality score per factor.",
+            "input_schema": _QUALITY_ARRAY_SCHEMA,
             "cache_control": {"type": "ephemeral"},
         }]
         kwargs = dict(
@@ -854,52 +754,46 @@ class EvidenceGroundedScorer(_BaseScorer):
                     payload = json.loads(payload)
                 return payload
         raise RuntimeError(
-            f"EvidenceGroundedScorer: no score_factors tool_use "
+            f"FactorQualityScorer: no score_factors tool_use "
             f"(stop_reason={resp.stop_reason})"
         )
 
-    def _nan_verdict(self, label) -> dict:
-        return {"id": label, "program": None, "verdict": "noise",
-                "score": float("nan"), "confidence": float("nan"),
-                "evidence_agreement": None, "verified": bool(self.verify),
-                "revised": False}
-
-    # -- deterministic verification ---------------------------------------
     @staticmethod
-    def _mismatch(evidence: dict, verdict: dict):
-        """Return a verification note if the verdict is confident but the
-        evidence (co-expression + best curated overlap) doesn't back it, else None."""
-        ce = evidence.get("coexpression", {})
-        ve = ce.get("eigengene_ve")
-        rho = ce.get("mean_spearman")
-        best = evidence.get("best_set_overlap")
-        conf = verdict.get("confidence")
-        weak_coexpr = (ve is not None and ve == ve and ve < 0.25) and (
-            rho is None or rho != rho or rho < 0.1)
-        frac = (best or {}).get("overlap_frac", 0.0)
-        weak_curated = frac < 0.25
-        if conf is not None and conf >= 0.7 and weak_coexpr and weak_curated:
-            best_txt = (f"{best['gene_set']} (overlap {best['overlap']}/{best['set_size']})"
-                        if best else "no curated set")
-            return (
-                "VERIFICATION — reconcile before finalizing: you named "
-                f"'{verdict.get('program')}' at confidence {conf:.2f}, but in "
-                f"these cells the genes barely co-express (eigengene_VE="
-                f"{ve:.2f}, mean_Spearman={rho if rho == rho else float('nan'):+.2f}) "
-                f"and their best curated match is weak ({best_txt}, "
-                f"{frac:.0%} of the genes). If the data do not support a single "
-                "coherent program, lower confidence, set verdict to 'mixture' or "
-                "'noise', and set evidence_agreement to 'partial' or 'contradicted'."
-            )
-        return None
+    def _match_by_id(labels, entries) -> dict[str, dict]:
+        """Map each requested label -> entry. Match by `id`; positional fallback
+        when counts align. Missing labels are left absent (caller supplies NaN)."""
+        labels = [str(x) for x in labels]
+        label_set = set(labels)
+        entries = [e for e in (entries or []) if isinstance(e, dict)]
+        out: dict[str, dict] = {}
+        used = [False] * len(entries)
+        for i, e in enumerate(entries):
+            eid = str(e.get("id", "")).strip()
+            if eid in label_set and eid not in out:
+                out[eid] = e
+                used[i] = True
+        missing = [x for x in labels if x not in out]
+        leftover = [e for i, e in enumerate(entries) if not used[i]]
+        if missing and len(missing) == len(leftover):
+            for x, e in zip(missing, leftover):
+                out[x] = e
+        return out
+
+    @staticmethod
+    def _nan_row(label) -> dict:
+        return {"id": label, "quality": float("nan"), "program": None, "reason": None}
 
     # -- public entry point ------------------------------------------------
     def _cache_key(self, genes, evidence_digest=""):
-        return (self.model, self.cell_type_context, _gene_hash(genes),
-                evidence_digest, bool(self.verify))
+        key = (self.model, self.cell_type_context, _gene_hash(genes),
+               evidence_digest, QUALITY_RUBRIC_VERSION)
+        # bare tuple when list_variant is "" so every pre-parity cached score stays readable
+        return key if not self.list_variant else (*key, self.list_variant)
 
     @staticmethod
-    def _evidence_digest(evidence: dict) -> str:
+    def _evidence_digest(evidence: dict, ev_text: str = "") -> str:
+        if ev_text and not evidence:
+            return hashlib.sha256(ev_text.encode()).hexdigest()[:16]
         ce = evidence.get("coexpression", {})
         best = evidence.get("best_set_overlap") or {}
         te = evidence.get("top_enriched") or []
@@ -916,117 +810,85 @@ class EvidenceGroundedScorer(_BaseScorer):
 
         ``factor_to_payload`` maps ``label -> {"genes": [...], "evidence": {...}}``
         where ``evidence`` is a ``factor_evidence.build_factor_evidence`` bundle
-        (or ``{}``). Returns ``{label: verdict-dict}`` with the tool-schema fields
-        plus ``verified`` and ``revised`` flags.
+        (or ``{}``). A pre-rendered ``"ev_text"`` may be given instead of
+        ``evidence`` (used by the smoke test). Returns
+        ``{label: {"quality", "program", "reason"}}``; unscored factors get
+        ``quality=nan`` and are never cached.
         """
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
         from factor_evidence import format_evidence
 
         out: dict[str, dict] = {}
-        pending: list[dict] = []  # {label, genes, evidence, ev_text, key}
+        pending: list[dict] = []  # {label, genes, ev_text, key}
         for label, payload in factor_to_payload.items():
             genes = list(payload.get("genes", []))
             evidence = payload.get("evidence", {}) or {}
-            key = self._cache_key(genes, self._evidence_digest(evidence))
+            ev_text = payload.get("ev_text") or (format_evidence(evidence) if evidence else "")
+            key = self._cache_key(genes, self._evidence_digest(evidence, ev_text))
             if key in self.cache:
                 out[label] = self.cache[key]
                 continue
-            ev_text = format_evidence(evidence) if evidence else ""
-            pending.append({"label": label, "genes": genes, "evidence": evidence,
-                            "ev_text": ev_text, "key": key})
+            pending.append({"label": label, "genes": genes, "ev_text": ev_text, "key": key})
         if not pending:
             return out
 
-        # Many factors per LLM call: the dominant cost is the fixed per-call harness
-        # overhead (a fresh `claude -p` reloads the whole system prompt + tool schemas),
-        # so batching ~batch_size factors amortizes it. Batches run concurrently; the
-        # verify re-score is itself batched (one extra call per batch, not per factor).
         batches = [pending[i:i + self.batch_size]
                    for i in range(0, len(pending), self.batch_size)]
         workers = min(self.max_workers, len(batches))
         dirty = False
-        print(f"  EvidenceGroundedScorer({self.model}): scoring {len(pending)} factors "
-              f"in {len(batches)} batch(es) of <= {self.batch_size} ({workers}-way)...")
+        print(f"  FactorQualityScorer({self.model}): scoring {len(pending)} factors "
+              f"in {len(batches)} call(s) of <= {self.batch_size} ({workers}-way)...")
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futs = [ex.submit(self._score_batch, b) for b in batches]
             for done, fut in enumerate(as_completed(futs), 1):
-                for label, key, verdict in fut.result():
-                    out[label] = verdict
-                    sc = verdict.get("score")
-                    if isinstance(sc, (int, float)) and sc == sc:  # cache non-NaN only
-                        self.cache[key] = verdict
+                for label, key, row in fut.result():
+                    out[label] = row
+                    q = row.get("quality")
+                    if isinstance(q, (int, float)) and q == q:  # cache non-NaN only
+                        self.cache[key] = row
                         dirty = True
                 if dirty:  # save after each batch — survives Ctrl-C
                     self._save_cache()
-                print(f"    {done}/{len(batches)} batches done", end="\r", flush=True)
+                print(f"    {done}/{len(batches)} call(s) done", end="\r", flush=True)
         print()
+        n_nan = sum(1 for r in out.values() if not (r.get("quality") == r.get("quality")))
+        if n_nan:
+            print(f"  ! FactorQualityScorer({self.model}): {n_nan}/{len(out)} factors unscored "
+                  "(NaN) — rerun to fill them; NaNs are not cached.")
         return out
 
     def _score_batch(self, batch: list[dict]) -> list[tuple]:
-        """Score one batch (one LLM call) + a batched verify re-score for any
-        confident-but-unsupported verdicts. Returns ``[(label, key, verdict), ...]``."""
+        """Score one batch in one LLM call. Returns ``[(label, key, row), ...]``."""
         labels = [it["label"] for it in batch]
         items = [{"label": it["label"], "genes": it["genes"], "ev_text": it["ev_text"]}
                  for it in batch]
         try:
-            by_label = self._match_verdicts(labels, self._call_batch(items))
+            by_label = self._match_by_id(labels, self._call_batch(items))
         except Exception as exc:
-            print(f"  ! EvidenceGroundedScorer({self.model}): batch failed: {exc}")
+            print(f"  ! FactorQualityScorer({self.model}): batch failed: {exc}")
             by_label = {}
 
         results: list[tuple] = []
-        reverify: list[tuple] = []  # (item, note) for confident-but-unsupported factors
         for it in batch:
-            verdict = by_label.get(it["label"])
-            if not isinstance(verdict, dict) or not isinstance(verdict.get("score"), (int, float)):
-                results.append((it["label"], it["key"], self._nan_verdict(it["label"])))
+            row = by_label.get(it["label"])
+            q = row.get("quality") if isinstance(row, dict) else None
+            if not isinstance(q, (int, float)) or isinstance(q, bool) or q != q:
+                results.append((it["label"], it["key"], self._nan_row(it["label"])))
                 continue
-            verdict.setdefault("id", it["label"])
-            verdict["verified"] = bool(self.verify)
-            verdict["revised"] = False
-            note = self._mismatch(it["evidence"], verdict) if self.verify else None
-            if note is not None:
-                reverify.append((it, note))
-                continue
-            verdict.setdefault("evidence_agreement",
-                               "contradicted" if self._mismatch(it["evidence"], verdict)
-                               else "supported")
-            results.append((it["label"], it["key"], verdict))
-
-        if reverify:
-            items2 = [{"label": it["label"], "genes": it["genes"],
-                       "ev_text": it["ev_text"], "note": note} for it, note in reverify]
-            try:
-                v2 = self._match_verdicts([it["label"] for it, _ in reverify],
-                                          self._call_batch(items2))
-            except Exception as exc:
-                print(f"  ! EvidenceGroundedScorer({self.model}): verify batch failed: {exc}")
-                v2 = {}
-            for it, _ in reverify:
-                verdict = v2.get(it["label"])
-                if not isinstance(verdict, dict) or not isinstance(verdict.get("score"), (int, float)):
-                    verdict = by_label.get(it["label"]) or self._nan_verdict(it["label"])
-                    revised = False
-                else:
-                    revised = True
-                verdict.setdefault("id", it["label"])
-                verdict["verified"] = True
-                verdict["revised"] = revised
-                verdict.setdefault("evidence_agreement",
-                                   "contradicted" if self._mismatch(it["evidence"], verdict)
-                                   else "supported")
-                results.append((it["label"], it["key"], verdict))
+            row = {"id": it["label"], "quality": int(q),
+                   "program": row.get("program"), "reason": row.get("reason")}
+            results.append((it["label"], it["key"], row))
         return results
 
 
 # ---------------------------------------------------------------------------
-# Smoke test
+# Smoke tests
 # ---------------------------------------------------------------------------
 
 
 def smoke_test_api(scorer_cls, **kwargs):
-    """Run a quick monocyte-vs-garbage check against any scorer class."""
+    """Run a quick monocyte-vs-garbage check against any 0-100 scorer class."""
     scorer = scorer_cls(
         cache_path=None,
         cell_type_context="classical human monocytes from peripheral blood",
@@ -1040,7 +902,38 @@ def smoke_test_api(scorer_cls, **kwargs):
     )
     print(f"{scorer_cls.__name__}({scorer.model}): {out}")
     assert out["monocyte_module"]["score"] >= 70, "monocyte module should score high"
-    assert out["random_garbage"]["score"] <= 40, "random garbage should score low"
+    assert out["random_garbage"]["score"] <= 40, "monocyte garbage should score low"
+
+
+def smoke_test_quality(**kwargs):
+    """One LLM call: a textbook OXPHOS factor (strong evidence) must score >= 8,
+    a random list with null evidence <= 3. Exercises prompt + schema + parsing."""
+    scorer = FactorQualityScorer(
+        cache_path=None,
+        cell_type_context="classical human monocytes from peripheral blood",
+        **kwargs,
+    )
+    good = {
+        "genes": ["NDUFA1", "NDUFB2", "COX7C", "COX5B", "UQCRB", "ATP5F1E", "SDHB",
+                  "CYC1", "MT-CO1", "MT-ND4"],
+        "ev_text": ("  co-expression (in this population, 10/10 genes found): "
+                    "eigengene_VE=0.55, mean_Spearman=+0.31, frac|r|>0.3=0.48\n"
+                    "  enriched[lib1]: HALLMARK_OXIDATIVE_PHOSPHORYLATION "
+                    "(ER=12.4, q=3.1e-14, overlap 9/200, sig)\n"
+                    "  embedding compactness (centroid cosine): 0.71"),
+    }
+    bad = {
+        "genes": ["RBM27", "POLR3K", "MIR4500HG", "LRRC8B", "ZNF706", "TMEM248",
+                  "CCDC58", "FAM118A", "SPATA5L1", "ANKRD13C"],
+        "ev_text": ("  co-expression (in this population, 10/10 genes found): "
+                    "eigengene_VE=0.06, mean_Spearman=+0.01, frac|r|>0.3=0.00\n"
+                    "  enriched: no gene set overlaps the top genes\n"
+                    "  embedding compactness (centroid cosine): 0.12"),
+    }
+    out = scorer.score_factors({"oxphos_module": good, "random_garbage": bad})
+    print(f"FactorQualityScorer({scorer.model}): {out}")
+    assert out["oxphos_module"]["quality"] >= 8, "textbook OXPHOS module should score >= 8"
+    assert out["random_garbage"]["quality"] <= 3, "random garbage should score <= 3"
 
 
 if __name__ == "__main__":
@@ -1052,3 +945,5 @@ if __name__ == "__main__":
         smoke_test_api(GeminiAPIScorer)
     if which == "cli":
         smoke_test_api(ClaudeCLIScorer, model="haiku")
+    if which in ("quality", "all"):
+        smoke_test_quality()

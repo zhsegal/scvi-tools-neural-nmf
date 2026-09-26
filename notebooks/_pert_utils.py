@@ -28,8 +28,12 @@ def _as_dense(x):
 
 @torch.no_grad()
 def encode(model, adata=None, give_mean: bool = True):
-    """Posterior-mean latent (N, L) for the model's registered cells."""
-    return model.get_latent_representation(adata, give_mean=give_mean)
+    """Posterior-mean latent (N, L) for the model's registered cells, in the space ``generative()``
+    takes. A SemanticSCVI with softplus activities (the additive decoder) reports
+    softplus(E[z]) by default, and decoding that would apply softplus twice, so raw z is requested
+    and every shift is done in z. Other models do not take the keyword."""
+    kw = {"activity": False} if getattr(model.module, "activity", None) == "softplus" else {}
+    return model.get_latent_representation(adata, give_mean=give_mean, **kw)
 
 
 def _generative_px(model, z, library_log, batch_index=None, y=None):
@@ -175,15 +179,19 @@ def compute_delta(model, adata, cond_key="condition", ctrl="control", stim="stim
     return z[si].mean(0) - z[ci].mean(0), z
 
 
-def predict_perturbation(model, adata, held_out, cond_key="condition", ctrl="control",
+def predict_perturbation(model, adata, held_out=None, cond_key="condition", ctrl="control",
                          stim="stimulated", ct_key="cell_type", batch_codes=None,
                          label_codes=None, counts_layer="counts", balance=False, seed=0,
-                         n_samples=20, target_sum=1e4):
-    """scGen latent arithmetic for one held-out cell type.
+                         n_samples=20, target_sum=1e4, held_mask=None):
+    """scGen latent arithmetic for one held-out group.
 
-    ``balance`` toggles scGen-style composition balancing of the delta. The
-    held-out type's stimulated cells are always excluded from the delta so the
-    prediction is out-of-sample.
+    The held-out group is either a cell type (``held_out``, back-compat) or an
+    arbitrary boolean ``held_mask`` over all cells (donor / celltype / donor x
+    celltype -- see the v2 regime loop). Exactly one of the two must be given.
+    The delta is always estimated with the held-out group's *stimulated* cells
+    excluded, so the prediction stays out-of-sample.
+
+    ``balance`` toggles scGen-style composition balancing of the delta.
 
     Prediction is posterior-predictive (``sample_lognorm``): decoded counts are
     sampled from the NB and processed through the same ``normalize_total`` +
@@ -192,18 +200,25 @@ def predict_perturbation(model, adata, held_out, cond_key="condition", ctrl="con
 
     Returns
     -------
-    pred_log : (n_ctrl_heldout, G) predicted-stim in log-norm space (mean over
-               ``n_samples`` posterior draws) -- ready for ``r2_mean``.
-    delta    : (L,) latent shift.
-    tgt      : (N,) boolean mask of the held-out control cells that were shifted.
+    pred_log    : (n_ctrl_heldout, G) predicted-stim in log-norm space (mean over
+                  ``n_samples`` posterior draws).
+    delta       : (L,) latent shift.
+    tgt         : (N,) boolean mask of the held-out control cells that were shifted.
+    z_ctrl_mean : (L,) mean latent of the held-out control cells (no shift).
+    z_pred_mean : (L,) mean latent of the *predicted* held-out stim (``z[tgt]+delta``).
     """
-    is_held = (adata.obs[ct_key] == held_out).to_numpy()
-    _, is_stim = _condition_masks(adata.obs, cond_key, ctrl, stim)
-    exclude = is_held & is_stim  # never let the held-out target's stim leak into delta
+    if (held_out is None) == (held_mask is None):
+        raise ValueError("pass exactly one of held_out= or held_mask=")
+    if held_mask is None:
+        held_group = (adata.obs[ct_key] == held_out).to_numpy()
+    else:
+        held_group = np.asarray(held_mask, dtype=bool)
+
+    is_ctrl, is_stim = _condition_masks(adata.obs, cond_key, ctrl, stim)
+    exclude = held_group & is_stim  # never let the held-out target's stim leak into delta
     delta, z = compute_delta(model, adata, cond_key, ctrl, stim, ct_key=ct_key,
                              balance=balance, exclude=exclude, seed=seed)
-    is_ctrl, _ = _condition_masks(adata.obs, cond_key, ctrl, stim)
-    tgt = is_held & is_ctrl
+    tgt = held_group & is_ctrl
 
     counts = adata.layers[counts_layer][tgt]
     lib = np.asarray(_as_dense(counts).sum(1)).reshape(-1)
@@ -211,9 +226,10 @@ def predict_perturbation(model, adata, held_out, cond_key="condition", ctrl="con
 
     bi = None if batch_codes is None else np.asarray(batch_codes)[tgt]
     y = None if label_codes is None else np.asarray(label_codes)[tgt]
-    pred_log = sample_lognorm(model, z[tgt] + delta, lib_log, batch_index=bi, y=y,
+    z_shift = z[tgt] + delta
+    pred_log = sample_lognorm(model, z_shift, lib_log, batch_index=bi, y=y,
                               n_samples=n_samples, target_sum=target_sum, seed=seed)
-    return pred_log, delta, tgt
+    return pred_log, delta, tgt, z[tgt].mean(0), z_shift.mean(0)
 
 
 # ---------------------------------------------------------------------------
@@ -266,6 +282,54 @@ def r2_control_baseline(ctrl_log, real_stim_log, genes_idx=None):
     return r2_mean(ctrl_log, real_stim_log, genes_idx)
 
 
+def _pearson2(a, b):
+    from scipy.stats import pearsonr
+
+    a = np.asarray(a, dtype=np.float64).ravel()
+    b = np.asarray(b, dtype=np.float64).ravel()
+    if a.size < 2 or np.std(a) == 0 or np.std(b) == 0:
+        return float("nan")
+    return float(pearsonr(a, b)[0] ** 2)
+
+
+def r2_latent(z_pred_mean, z_real_mean):
+    """R^2 of the mean latent state = pearson^2 over the L latent dimensions.
+
+    ``z_pred_mean`` = mean over held-out control cells of (z_ctrl + delta);
+    ``z_real_mean`` = mean latent of the real held-out *stimulated* cells. Tests
+    whether the predicted latent centroid lands on the real perturbed centroid.
+    """
+    return _pearson2(z_pred_mean, z_real_mean)
+
+
+def lfc(stim_log, ctrl_log):
+    """Per-gene log-fold-change = mean_cells(stim_log) - mean_cells(ctrl_log).
+
+    ``*_log`` are (cells, genes) in the shared log-norm space (``to_scale_space``
+    / ``sample_lognorm``). Difference of two mean-of-log profiles = log ratio of
+    normalized geometric means -- the perturbation signature, baseline removed.
+    """
+    return (np.asarray(stim_log, dtype=np.float64).mean(0)
+            - np.asarray(ctrl_log, dtype=np.float64).mean(0))
+
+
+def r2_lfc(pred_stim_log, held_ctrl_log, real_stim_log, genes_idx=None):
+    """R^2 of the per-gene log-fold-change (predicted vs real).
+
+    predicted LFC = mean(pred_stim) - mean(held_ctrl);
+    real LFC      = mean(real_stim) - mean(held_ctrl).
+    Both LFCs share the *same* held-out control baseline, so this isolates how
+    well the model transfers the perturbation *direction/magnitude* -- unlike
+    absolute mean-expression R^2, it cannot be won by the shared baseline alone.
+    ``genes_idx`` restricts to a subset (e.g. top-100 DEG indices).
+    """
+    p = lfc(pred_stim_log, held_ctrl_log)
+    r = lfc(real_stim_log, held_ctrl_log)
+    if genes_idx is not None:
+        p, r = p[genes_idx], r[genes_idx]
+    return _pearson2(p, r)
+
+
 def reconstruction_gate(model, adata, real_logspace, batch_codes=None, label_codes=None,
                         counts_layer="counts", thresh: float = 0.9, n_samples=20,
                         target_sum: float = 1e4, seed: int = 0):
@@ -293,6 +357,17 @@ def reconstruction_gate(model, adata, real_logspace, batch_codes=None, label_cod
 # ---------------------------------------------------------------------------
 # scGen reg_mean_plot (hand-rolled; not in the fork)
 # ---------------------------------------------------------------------------
+#: Panel accents, taken from the shared figure system in `benchmark_modalities`
+#: (MODEL_COLORS / _FALLBACK_COLOR) so these grids read as part of the same set.
+#: The warm accent is the one colour in that ramp not bound to a model arm, which is
+#: what a highlighted gene subset needs -- it must not read as "this is cNMF".
+_C_ALL_GENES = "#9aa0a6"
+_C_DEG = "#e76f51"
+#: font sizes stay relative to the shared rcParams `font.size` rather than absolute,
+#: so `benchmark_modalities.apply_style()` governs the scale here too.
+_FS_ANNOT = "small"
+_FS_STAT = "small"
+
 
 
 def reg_mean_plot(ax, pred_log, real_log, gene_names, deg_idx=None, top_label=10,
@@ -308,13 +383,13 @@ def reg_mean_plot(ax, pred_log, real_log, gene_names, deg_idx=None, top_label=10
     r2_all = r2_mean(pred_log, real_log)
     r2_deg = r2_mean(pred_log, real_log, deg_idx) if deg_idx is not None else np.nan
 
-    ax.scatter(r, p, s=6, alpha=0.4, color="#9aa0a6", label="all genes", rasterized=True)
+    ax.scatter(r, p, s=6, alpha=0.4, color=_C_ALL_GENES, label="all genes", rasterized=True)
     if deg_idx is not None:
-        ax.scatter(r[deg_idx], p[deg_idx], s=14, alpha=0.8, color="#d1495b", label="top-100 DEG")
+        ax.scatter(r[deg_idx], p[deg_idx], s=14, alpha=0.8, color=_C_DEG, label="top-100 DEG")
         # label the top up-DEGs (highest real mean among DEGs)
         order = np.asarray(deg_idx)[np.argsort(r[deg_idx])[::-1][:top_label]]
         for gi in order:
-            ax.annotate(str(gene_names[gi]), (r[gi], p[gi]), fontsize=6, alpha=0.8)
+            ax.annotate(str(gene_names[gi]), (r[gi], p[gi]), fontsize=_FS_ANNOT, alpha=0.8)
 
     lo = float(min(r.min(), p.min()))
     hi = float(max(r.max(), p.max()))
@@ -322,10 +397,109 @@ def reg_mean_plot(ax, pred_log, real_log, gene_names, deg_idx=None, top_label=10
     txt = f"$R^2_{{all}}$={r2_all:.3f}"
     if deg_idx is not None:
         txt += f"\n$R^2_{{top100}}$={r2_deg:.3f}"
-    ax.text(0.05, 0.95, txt, transform=ax.transAxes, va="top", fontsize=8)
+    ax.text(0.05, 0.95, txt, transform=ax.transAxes, va="top", fontsize=_FS_STAT)
     ax.set_xlabel("real stimulated (mean, log)")
     ax.set_ylabel("predicted stimulated (mean, log)")
     if title:
         ax.set_title(title)
-    ax.legend(loc="lower right", fontsize=6, frameon=False)
+    ax.legend(loc="lower right", frameon=False)
     return r2_all, r2_deg
+
+
+def reg_lfc_plot(ax, pred_stim_log, held_ctrl_log, real_stim_log, gene_names,
+                 deg_idx=None, top_label=10, title=None):
+    """LFC regression scatter: predicted vs real per-gene log-fold-change.
+
+    The v2 analogue of ``reg_mean_plot`` -- scatters predicted LFC vs real LFC
+    (baseline removed), overlays the DEG subset, annotates R^2(LFC all) and
+    R^2(LFC top-DEG), labels the strongest up-DEGs, draws y=x. Returns
+    (r2_lfc_all, r2_lfc_deg).
+    """
+    r = lfc(real_stim_log, held_ctrl_log)
+    p = lfc(pred_stim_log, held_ctrl_log)
+    r2_all = _pearson2(p, r)
+    r2_deg = _pearson2(p[deg_idx], r[deg_idx]) if deg_idx is not None else np.nan
+
+    ax.scatter(r, p, s=6, alpha=0.4, color=_C_ALL_GENES, label="all genes", rasterized=True)
+    if deg_idx is not None:
+        ax.scatter(r[deg_idx], p[deg_idx], s=14, alpha=0.8, color=_C_DEG, label="top-100 DEG")
+        order = np.asarray(deg_idx)[np.argsort(r[deg_idx])[::-1][:top_label]]
+        for gi in order:
+            ax.annotate(str(gene_names[gi]), (r[gi], p[gi]), fontsize=_FS_ANNOT, alpha=0.8)
+
+    lo = float(min(r.min(), p.min()))
+    hi = float(max(r.max(), p.max()))
+    ax.plot([lo, hi], [lo, hi], ls="--", lw=0.8, color="black", alpha=0.6)
+    ax.axhline(0, lw=0.5, color="black", alpha=0.3)
+    ax.axvline(0, lw=0.5, color="black", alpha=0.3)
+    txt = f"$R^2_{{LFC,all}}$={r2_all:.3f}"
+    if deg_idx is not None:
+        txt += f"\n$R^2_{{LFC,top100}}$={r2_deg:.3f}"
+    ax.text(0.05, 0.95, txt, transform=ax.transAxes, va="top", fontsize=_FS_STAT)
+    ax.set_xlabel("real LFC (stim - ctrl, log)")
+    ax.set_ylabel("predicted LFC (stim - ctrl, log)")
+    if title:
+        ax.set_title(title)
+    ax.legend(loc="lower right", frameon=False)
+    return r2_all, r2_deg
+
+
+# ---------------------------------------------------------------------------
+# Latent-space UMAP (CPA disentangled-latent panel)
+# ---------------------------------------------------------------------------
+
+
+def latent_umap(ax, z, labels, *, bg_labels=(), emphasize=(), palette=None,
+                seed=0, title=None, s_bg=4, s_fg=16, legend=True, n_neighbors=15):
+    """UMAP of a frozen latent on a given Axes, colored by `labels`.
+
+    Computes ``sc.pp.neighbors`` + ``sc.tl.umap`` (both seeded) on ``z`` (N, L) and
+    scatters the 2-D embedding colored by the string array ``labels``.
+    ``bg_labels`` categories are drawn first in grey (context, e.g. control /
+    unrelated perturbations); ``emphasize`` categories are drawn last with a larger
+    marker + black edge (e.g. predicted-double clouds). Returns the (N, 2) coords so
+    a caller can overlay extra points in the *same* embedding by stacking them into
+    ``z`` beforehand. Keeps UMAP compute inside the notebook — not the login node.
+    """
+    import matplotlib.pyplot as plt
+    import scanpy as sc
+
+    labels = np.asarray(labels).astype(str)
+    ad = sc.AnnData(np.asarray(z, dtype=np.float32))
+    sc.pp.neighbors(ad, use_rep="X", n_neighbors=n_neighbors, random_state=seed)
+    sc.tl.umap(ad, random_state=seed)
+    xy = ad.obsm["X_umap"]
+
+    bg = set(map(str, bg_labels))
+    emph = set(map(str, emphasize))
+    fg_cats = [c for c in dict.fromkeys(labels) if c not in bg]
+    cmap = plt.get_cmap("tab20" if len(fg_cats) > 10 else "tab10")
+    palette = dict(palette or {})
+    for i, c in enumerate(fg_cats):         # fill any categories the caller didn't color
+        palette.setdefault(c, cmap(i % cmap.N))
+
+    for c in bg:                            # context only — kept out of the legend
+        m = labels == c
+        if m.any():
+            ax.scatter(xy[m, 0], xy[m, 1], s=s_bg, alpha=0.3, color="#c8ccd0",
+                       linewidths=0, rasterized=True)
+    for c in fg_cats:
+        if c in emph:
+            continue
+        m = labels == c
+        ax.scatter(xy[m, 0], xy[m, 1], s=s_bg + 2, alpha=0.6, color=palette[c],
+                   linewidths=0, label=c if legend else None, rasterized=True)
+    for c in fg_cats:                       # emphasized drawn on top
+        if c not in emph:
+            continue
+        m = labels == c
+        ax.scatter(xy[m, 0], xy[m, 1], s=s_fg, alpha=0.9, color=palette[c],
+                   edgecolors="black", linewidths=0.3, label=c if legend else None)
+
+    ax.set_xticks([]); ax.set_yticks([])
+    ax.set_xlabel("UMAP1"); ax.set_ylabel("UMAP2")
+    if title:
+        ax.set_title(title)
+    if legend:
+        ax.legend(loc="best", frameon=False, markerscale=1.5)
+    return xy

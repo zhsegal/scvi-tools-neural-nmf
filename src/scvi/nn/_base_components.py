@@ -1,4 +1,5 @@
 import collections
+import math
 from collections.abc import Callable, Iterable
 from typing import Literal
 
@@ -29,6 +30,421 @@ class PositiveLinear(nn.Module):
         if self.bias is not None:
             return torch.nn.functional.linear(x, weight, self.bias)
         return torch.nn.functional.linear(x, weight)
+
+
+class SemanticPositiveLinear(nn.Module):
+    """Structural gene-embedding decoder: loadings are a function of a frozen gene embedding.
+
+    W = softplus(logit(g, k)), shape [out_features(G), in_features(K)], where S is the frozen
+    L2-normalized gene embedding [G, D] and alpha [K, D] are learned factor embeddings (each factor =
+    a direction in embedding space). Drop-in replacement for ``PositiveLinear`` as the ``X_layer`` of
+    a ``DualLinear`` — same forward signature, non-negative weights.
+
+    Two parameterizations of the logit:
+
+    ``scale_mode='raw'`` (default, the original)
+        ``logit = (S @ alpha.T)/tau - b``. Here ``||alpha_k||/tau`` *is* the inverse temperature and
+        gradient descent grows it without bound: on haniffa_cd8 it went from 1 at k-means init to
+        22-39, which with a per-factor cosine std of ~0.06 puts 73% of logits below -3. Softplus below
+        -3 is effectively ``exp``, i.e. an unbounded multiplicative link, so a 0.1 cosine difference
+        becomes a 20x loading ratio and each gene's K-vector goes near one-hot. ``tau`` cannot fix this
+        because it is the same knob the optimizer is already free to move.
+
+    ``scale_mode='decoupled'`` (recommended)
+        ``logit = s_k * cos(S_g, alpha_k) - b_k`` with ``alpha`` L2-normalized on use, so direction and
+        sharpness are separate parameters. ``s_k`` is bounded by construction,
+        ``s = s_min + (s_max - s_min) * sigmoid(scale_raw)`` — a sigmoid rather than ``exp`` + clamp so
+        the gradient does not vanish at the boundary (cf. CLIP's learned-and-clamped logit scale;
+        ArcFace/CosFace normalize prototypes and fix the scale outright).
+
+    ``b_mode='quantile'`` makes breadth an explicit knob: ``b_k`` is pinned at the ``b_quantile``
+    quantile of that factor's cosines, so ~``(1 - b_quantile)`` of genes sit above the softplus knee.
+    (With ``b_slack=0`` the ``b`` parameter is then inert — no gradient reaches it. It stays registered
+    so a checkpoint can be reloaded under either ``b_mode``.)
+    The quantile is taken over **valid** rows only — genes missing from the embedding vocabulary have
+    an all-zero row and hence cosine exactly 0 for every factor, which would drag every threshold
+    toward 0 and recreate a linear-regime "dump" factor. With ``b_slack > 0`` the data may move the
+    threshold within +-``b_slack`` logits.
+
+    ``missing_residual=True`` gives the vocabulary-missing genes their own bounded free logits
+    (expiMap-style de novo capacity) so they stop forcing one factor to be a near-constant dump for
+    all of them; ``bias=True`` adds a per-gene intercept, which the surrounding ``DualLinear``/
+    ``LinearDecoderSCVI`` chain already threads but this layer used to silently drop.
+
+    ``b_detach=False`` stops detaching the quantile threshold. Detached (the default, and what every
+    run through Round C used), the gradient sees a *fixed* ``b_eff`` and therefore reads "raising
+    ``s_k`` lifts every top gene's logit" as a free win — which is why ``s_k`` walks to
+    ``logit_scale_max`` in every configuration tried, at 15, 30 and 60. Mathematically ``q_k`` scales
+    with ``s_k``, so letting the gradient flow through it removes that phantom incentive and lets the
+    data choose a sharpness inside the bound.
+
+    ``proj_dim=d`` inserts a learned, **gene-independent** projection ``P [D, d]`` before the
+    similarity: ``logit = s_k * cos(S_g P, alpha_k) - b_k`` with ``alpha [K, d]``. Without it the
+    similarity is a plain cosine in the raw embedding metric, so every embedding direction counts
+    equally and the only way to sharpen the map is to raise ``s_k``. Because ``P`` does not depend on
+    ``g``, the zero-shot path stays legal — an unseen gene is projected by the same matrix.
+
+    ``gate_mode='gene_factor'`` (or ``'gene'``) multiplies the loadings by hard-concrete L0 gates
+    (Louizos et al. 2018), ``W = m ⊙ softplus(logit)``. The gates can only switch a loading OFF: the
+    embedding still decides which factor a gene can belong to, and the data decides whether it
+    does. That targets the failure the structural decoder cannot fix by itself. A gene inside factor
+    k's cosine cap gets its loading whether or not its counts move with ``z_k``. Measured on
+    haniffa_cd8, a "G2M"-named factor's expressed genes were GZMK/CD74/CCL5. Gates start open
+    (``gate_init``), are penalized through :meth:`l0_penalty` (expected open fraction), and are
+    undefined for an unseen gene. :meth:`weights_for` is therefore the ungated prior, i.e. the
+    loading the gene would have before the data pruned it.
+    """
+
+    _HC_BETA, _HC_GAMMA, _HC_ZETA = 2.0 / 3.0, -0.1, 1.1   # hard-concrete temperature / stretch
+
+    def __init__(
+        self,
+        semantic_map,
+        n_latent,
+        tau=1.0,
+        alpha_init=None,
+        scale_mode: Literal["raw", "decoupled"] = "raw",
+        logit_scale_init: float = 15.0,
+        logit_scale_min: float = 5.0,
+        logit_scale_max: float = 30.0,
+        learn_scale: bool = True,
+        b_mode: Literal["free", "quantile"] = "free",
+        b_quantile: float = 0.98,
+        b_slack: float = 0.0,
+        b_detach: bool = True,
+        missing_residual: bool = False,
+        missing_residual_max: float = 3.0,
+        bias: bool = False,
+        proj_dim: int | None = None,
+        gate_mode: Literal["gene", "gene_factor"] | None = None,
+        gate_init: float = 3.0,
+        full_residual: bool = False,
+    ):
+        super().__init__()
+        if scale_mode not in ("raw", "decoupled"):
+            raise ValueError(f"scale_mode must be 'raw' or 'decoupled', got {scale_mode!r}")
+        if b_mode not in ("free", "quantile"):
+            raise ValueError(f"b_mode must be 'free' or 'quantile', got {b_mode!r}")
+        if gate_mode not in (None, "gene", "gene_factor"):
+            raise ValueError(f"gate_mode must be None, 'gene' or 'gene_factor', got {gate_mode!r}")
+        S = torch.nn.functional.normalize(semantic_map.float(), p=2, dim=1)
+        # non-persistent: S is rebuilt from `semantic_map`, which SemanticSCVI already carries in
+        # init_params_, so persisting it only bloated the checkpoint (~11 MB of 38 MB).
+        self.register_buffer("S", S, persistent=False)
+        self.register_buffer("valid_mask", S.norm(dim=1) > 0, persistent=False)
+        n_dim = S.shape[1]
+        if proj_dim is None:
+            self.register_parameter("proj", None)
+        else:
+            proj_dim = int(proj_dim)
+            if not 0 < proj_dim <= n_dim:
+                raise ValueError(f"proj_dim must be in (0, {n_dim}], got {proj_dim}")
+            p0 = torch.empty(n_dim, proj_dim)
+            nn.init.orthogonal_(p0)  # norm-preserving up to sqrt(d/D); rows renormalized on use
+            self.proj = nn.Parameter(p0)
+            n_dim = proj_dim
+        if alpha_init is None:
+            alpha_init = torch.randn(n_latent, n_dim) * (n_dim ** -0.5)
+        elif self.proj is not None and alpha_init.shape[1] != n_dim:
+            # the caller's k-means centroids live in the raw embedding space; project them through the
+            # same (initially random-orthogonal) P rather than re-running k-means in projected space,
+            # which is the same init up to the projection's distance distortion
+            alpha_init = alpha_init.float() @ self.proj.detach()
+        self.alpha = nn.Parameter(alpha_init.clone().float())  # [K, D] (or [K, proj_dim])
+        self.b = nn.Parameter(torch.zeros(n_latent))           # per-factor threshold
+        # a tensor buffer (not a float) so it follows .to(device); non-persistent because
+        # `factor_temp` already round-trips through init_params_.
+        self.register_buffer("tau", torch.tensor(float(tau)), persistent=False)
+
+        self.scale_mode = scale_mode
+        self.b_mode = b_mode
+        self.b_quantile = float(b_quantile)
+        self.b_slack = float(b_slack)
+        self.b_detach = bool(b_detach)
+        self.missing_residual = bool(missing_residual)
+        self.missing_residual_max = float(missing_residual_max)
+
+        if scale_mode == "decoupled":
+            if not (logit_scale_min < logit_scale_init < logit_scale_max):
+                raise ValueError("need logit_scale_min < logit_scale_init < logit_scale_max")
+            self.logit_scale_min = float(logit_scale_min)
+            self.logit_scale_max = float(logit_scale_max)
+            frac = (logit_scale_init - logit_scale_min) / (logit_scale_max - logit_scale_min)
+            raw0 = torch.full((n_latent,), math.log(frac / (1.0 - frac)))
+            self.scale_raw = nn.Parameter(raw0, requires_grad=bool(learn_scale))
+
+        if self.missing_residual:
+            missing_idx = (~self.valid_mask).nonzero(as_tuple=True)[0]
+            self.register_buffer("missing_idx", missing_idx, persistent=False)
+            self.residual = nn.Parameter(torch.zeros(missing_idx.numel(), n_latent))
+
+        if bias:
+            self.gene_bias = nn.Parameter(torch.zeros(S.shape[0]))
+        else:
+            self.register_parameter("gene_bias", None)
+
+        # free per-gene x factor logit correction on top of the embedding prior (penalized by the
+        # module); unseen genes get the prior alone, see `prior_weight` / `weights_for`
+        if full_residual:
+            self.full_residual = nn.Parameter(torch.zeros(S.shape[0], n_latent))
+        else:
+            self.register_parameter("full_residual", None)
+
+        self.gate_mode = gate_mode
+        if gate_mode is not None:
+            shape = (S.shape[0], 1) if gate_mode == "gene" else (S.shape[0], n_latent)
+            self.gate_logit = nn.Parameter(torch.full(shape, float(gate_init)))
+        else:
+            self.register_parameter("gate_logit", None)
+
+    def gates(self):
+        """Hard-concrete gates in [0, 1] (stochastic in training, their mean in eval), or None."""
+        if self.gate_logit is None:
+            return None
+        if self.training:
+            u = torch.rand_like(self.gate_logit).clamp(1e-6, 1.0 - 1e-6)
+            s = torch.sigmoid((u.log() - (-u).log1p() + self.gate_logit) / self._HC_BETA)
+        else:
+            s = torch.sigmoid(self.gate_logit)
+        return (s * (self._HC_ZETA - self._HC_GAMMA) + self._HC_GAMMA).clamp(0.0, 1.0)
+
+    def l0_penalty(self):
+        """Expected fraction of open gates (the L0 term, normalized so its weight is per-model)."""
+        if self.gate_logit is None:
+            return self.alpha.new_zeros(())
+        shift = self._HC_BETA * math.log(-self._HC_GAMMA / self._HC_ZETA)
+        return torch.sigmoid(self.gate_logit - shift).mean()
+
+    def logit_scale(self):
+        """Per-factor inverse temperature actually in force (``||alpha_k||/tau`` in raw mode)."""
+        if self.scale_mode == "raw":
+            return self.alpha.norm(dim=1) / self.tau
+        span = self.logit_scale_max - self.logit_scale_min
+        return self.logit_scale_min + span * torch.sigmoid(self.scale_raw)
+
+    def _embed(self, S):
+        """Apply the learned projection, if any. Gene-independent, so it is zero-shot legal."""
+        if self.proj is None:
+            return S
+        return torch.nn.functional.normalize(S @ self.proj, p=2, dim=1)
+
+    def _raw_logits(self, S):
+        """Pre-threshold logits for an arbitrary (already L2-normalized) embedding matrix."""
+        S = self._embed(S)
+        if self.scale_mode == "raw":
+            return (S @ self.alpha.t()) / self.tau
+        a = torch.nn.functional.normalize(self.alpha, p=2, dim=1)
+        return (S @ a.t()) * self.logit_scale()
+
+    def b_eff(self, raw_logits=None):
+        """Per-factor threshold actually subtracted.
+
+        In ``b_mode='quantile'`` this is a function of the **training** genes' logit distribution, so
+        evaluating unseen genes must reuse this value rather than recompute the quantile over the new
+        gene set (which would re-centre the threshold on different data).
+        """
+        if self.b_mode == "free":
+            return self.b
+        if raw_logits is None:
+            raw_logits = self._raw_logits(self.S)
+        # valid rows only: zero-embedding genes have cos == 0 for every factor
+        q_in = raw_logits[self.valid_mask]
+        q = torch.quantile(q_in.detach() if self.b_detach else q_in, self.b_quantile, dim=0)
+        return q + (self.b_slack * torch.tanh(self.b) if self.b_slack > 0 else 0.0)
+
+    def logits_for(self, semantic_map_new):
+        """Logits [G_new, K] for genes this layer never saw, with ``b_eff`` frozen at its training value.
+
+        Undefined whenever a gene-indexed *parameter* exists — a per-gene intercept (``bias=True``) or
+        the vocabulary-missing residual has no value for an unseen gene, so those configurations cannot
+        make a zero-shot prediction and say so rather than silently dropping the term.
+        """
+        if self.gene_bias is not None:
+            raise ValueError(
+                "logits_for() is undefined with bias=True: the per-gene intercept is a free "
+                "parameter with no value for an unseen gene."
+            )
+        if self.missing_residual:
+            raise ValueError(
+                "logits_for() is undefined with missing_residual=True: the residual is a free "
+                "per-gene logit with no value for an unseen gene."
+            )
+        S_new = torch.nn.functional.normalize(
+            semantic_map_new.float().to(self.S.device), p=2, dim=1
+        )
+        return self._raw_logits(S_new) - self.b_eff()
+
+    def weights_for(self, semantic_map_new):
+        """Non-negative loadings [G_new, K] for unseen genes — the zero-shot prediction of the
+        structural decoder. A free-``W`` decoder has no counterpart: its weight matrix has no row for
+        a gene that was not in the training gene set. Ungated: an unseen gene has no gate."""
+        return torch.nn.functional.softplus(self.logits_for(semantic_map_new))
+
+    def _logits(self):
+        logits = self._raw_logits(self.S)
+        logits = logits - self.b_eff(logits)
+        if self.missing_residual:
+            logits = logits.index_add(
+                0, self.missing_idx, self.missing_residual_max * torch.tanh(self.residual)
+            )
+        if self.gene_bias is not None:
+            logits = logits + self.gene_bias.unsqueeze(1)
+        if self.full_residual is not None:
+            logits = logits + self.full_residual
+        return logits
+
+    def prior_weight(self):
+        """Loadings from the embedding alone (no residual, gates, bias): ``weights_for`` on the
+        training genes reproduces this exactly."""
+        raw = self._raw_logits(self.S)
+        return torch.nn.functional.softplus(raw - self.b_eff(raw))
+
+    def residual_l1(self):
+        if self.full_residual is None:
+            return self.alpha.new_zeros(())
+        return self.full_residual.abs().mean()
+
+    def ungated_weight(self):
+        """The embedding-only loadings, before any gate prunes them."""
+        return torch.nn.functional.softplus(self._logits())
+
+    def effective_weight(self):
+        w = self.ungated_weight()
+        m = self.gates()
+        return w if m is None else w * m
+
+    @torch.no_grad()
+    def logit_stats(self):
+        """Diagnostics for the sharpness failure mode. ``frac_below_m3`` near 1 means softplus is
+        acting as ``exp`` and the per-gene loading profile is effectively one-hot."""
+        logits = self._logits()[self.valid_mask]
+        return {
+            "frac_below_m3": float((logits < -3).float().mean()),
+            "logit_std_per_factor": logits.std(0).cpu().numpy(),
+            "logit_mean_per_factor": logits.mean(0).cpu().numpy(),
+            "logit_scale": self.logit_scale().detach().cpu().numpy(),
+        }
+
+    def forward(self, x):
+        return torch.nn.functional.linear(x, self.effective_weight())
+
+
+class SemanticAdditiveDecoder(nn.Module):
+    """Rate-additive semantic NMF decoder: each factor is a gene *distribution* read off the embedding.
+
+    ``px_scale = softmax_g( log(β_0g + Σ_k h_k β_kg) + c_{batch, g} )`` with
+
+    * ``β_k = softmax_g(s_k · cos(S_g, α_k))`` — factor k's program, a distribution over genes that
+      is an explicit function of the frozen embedding (same ``α``, ``s_k``, projection machinery as
+      :class:`SemanticPositiveLinear`; a per-factor threshold would be a no-op under the softmax);
+    * ``β_0`` — a free background profile, so programs model counts added on top of a baseline
+      instead of having to carry mean expression;
+    * ``h ≥ 0`` — the factor activities (the module passes ``softplus(z)``);
+    * ``c_{batch, g}`` — a per-batch gene offset, i.e. a multiplicative gene scale per batch.
+
+    Versus the log-linear ``softmax(Wz)`` decoder:
+
+    * **Programs add counts rather than multiply them.** This is NMF / topic-model composition, the
+      one the DRVI ablation and cNMF favour for parts-based programs.
+    * **Loading mass is conserved.** Putting ``β_k`` mass on a gene with no counts predicts counts
+      where there are none, and moves mass away from the genes that do respond. The log-linear
+      decoder loads such genes for free: on haniffa_cd8 they named 2/10 factors.
+    * **``s_k`` gets a counter-force.** A sharper topic concentrates mass on fewer genes; a broader
+      one spends it on genes that do not respond. So a factor's breadth is set by the likelihood
+      instead of pinning at ``logit_scale_max``.
+
+    Zero-shot: :meth:`betas_for` scores unseen genes with the training genes' normalizer, so their
+    values are on the same scale as the trained ``β``.
+
+    ``logit_norm='std'`` divides each factor's cosines by their spread over the training genes,
+    ``β_k = softmax_g(s_k · cos(S_g, α_k) / σ_k)``, so ``s_k`` is in logit units per SD of cosine and
+    sets the same breadth for every factor. With raw cosines, a factor whose ``α`` lands on one gene's
+    embedding gets that gene as a many-SD outlier, and any fixed ``s`` then makes the program one-hot
+    (haniffa_cd8 / Parse: 4 of 10 programs at 1-2 effective genes). ``σ_k`` is always taken from the
+    training genes and detached, so :meth:`betas_for` stays on the trained scale.
+    """
+
+    def __init__(self, n_input, n_output, semantic_map, n_cat_list=None, *, background_init=None,
+                 eps=1e-8, logit_norm=None, residual=False, **topic_kwargs):
+        super().__init__()
+        for k in ("missing_residual", "bias", "gate_mode"):
+            if topic_kwargs.get(k):
+                raise ValueError(f"SemanticAdditiveDecoder does not support {k}")
+        if logit_norm not in (None, "std"):
+            raise ValueError(f"logit_norm must be None or 'std', got {logit_norm!r}")
+        self.logit_norm = logit_norm
+        topic_kwargs.setdefault("b_mode", "free")
+        self.topics = SemanticPositiveLinear(semantic_map, n_input, **topic_kwargs)
+        n_cat_list = [c for c in (n_cat_list or []) if c > 1]
+        self.n_batch = n_cat_list[0] if n_cat_list else 0
+        if self.n_batch:
+            self.batch_gene = nn.Parameter(torch.zeros(self.n_batch, n_output))
+        else:
+            self.register_parameter("batch_gene", None)
+        bg = (torch.zeros(n_output) if background_init is None
+              else torch.as_tensor(background_init, dtype=torch.float32).clone())
+        self.background_logit = nn.Parameter(bg)
+        self.eps = float(eps)
+        # free per-gene x factor logit correction u: beta_k = softmax_g(prior logits + u); the module
+        # penalizes |u|, so the embedding stays the program's prior rather than its definition
+        if residual:
+            self.residual = nn.Parameter(torch.zeros(n_output, n_input))
+        else:
+            self.register_parameter("residual", None)
+
+    def topic_logits(self, S=None):
+        logits = self.topics._raw_logits(self.topics.S if S is None else S)
+        if self.logit_norm is None:
+            return logits
+        train = logits if S is None else self.topics._raw_logits(self.topics.S)
+        # raw logits are s_k * cos, so s_k / std(raw) turns them into s_k * cos / std(cos)
+        sd = train[self.topics.valid_mask].std(0).detach().clamp_min(1e-6)
+        return logits * (self.topics.logit_scale() / sd)
+
+    def eff_genes(self):
+        """Effective genes per program, ``1 / sum_g beta_gk^2`` [K] (inverse participation ratio)."""
+        return 1.0 / self.beta().pow(2).sum(0)
+
+    def beta(self):
+        """Factor programs [G, K]; each column sums to 1. Written as ``exp(l - logsumexp l)``, the
+        same expression :meth:`betas_for` uses, so the zero-shot path reproduces it bit-for-bit on
+        the training genes (``softmax`` rounds differently: 1.6e-5 apart on CPU at s_k ~ 47)."""
+        logits = self.topic_logits()
+        if self.residual is not None:
+            logits = logits + self.residual
+        return torch.exp(logits - torch.logsumexp(logits, dim=0))
+
+    def beta_prior(self):
+        """Programs from the embedding alone (== :meth:`beta` without a residual)."""
+        logits = self.topic_logits()
+        return torch.exp(logits - torch.logsumexp(logits, dim=0))
+
+    def residual_l1(self):
+        if self.residual is None:
+            return self.background_logit.new_zeros(())
+        return self.residual.abs().mean()
+
+    def beta0(self):
+        return torch.softmax(self.background_logit, dim=0)
+
+    def betas_for(self, semantic_map_new):
+        """Program weights [G_new, K] for unseen genes, on the training genes' normalizer."""
+        S_new = torch.nn.functional.normalize(
+            semantic_map_new.float().to(self.topics.S.device), p=2, dim=1
+        )
+        lse = torch.logsumexp(self.topic_logits(), dim=0)
+        return torch.exp(self.topic_logits(S_new) - lse)
+
+    def forward(self, dispersion: str, h: torch.Tensor, library: torch.Tensor, *cat_list: int):
+        mix = self.beta0() + h @ self.beta().t()
+        logits = torch.log(mix + self.eps)
+        if self.batch_gene is not None:
+            b = cat_list[0]
+            oh = torch.nn.functional.one_hot(b.reshape(-1).long(), self.n_batch).to(logits.dtype)
+            logits = logits + oh @ self.batch_gene
+        px_scale = torch.softmax(logits, dim=-1)
+        px_rate = torch.exp(library) * px_scale
+        return px_scale, None, px_rate, torch.zeros_like(px_scale)
 
 
 class DualLinear(nn.Module):

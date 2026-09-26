@@ -12,8 +12,14 @@ Strategy (to stay within ~24 GB memcg cap):
 
 Reads:  notebooks/haniffa_covid_pbmc_raw.h5ad  (haniffa21.processed.h5ad)
 Writes: notebooks/haniffa_cd8_clean.h5ad
+
+``--hvg-n 0`` skips the seurat_v3 cap and keeps every gene detected in ``--min-cells`` cells. That
+is how ``data/haniffa_cd8_full.h5ad`` is built: the 4000-HVG cap spent 37 % of its vocabulary slots
+on genes that fail the benchmark's expression floor, and held only 27-38 % of each MSigDB set's
+genes. ``00_gene_selection.ipynb`` applies the floor to the full pool instead.
 """
 from __future__ import annotations
+import argparse
 import gc
 import sys
 import warnings
@@ -74,11 +80,19 @@ def _symbol_to_ensembl():
 
 
 def main():
-    if not IN_PATH.exists():
-        sys.exit(f"missing input: {IN_PATH}")
+    p = argparse.ArgumentParser()
+    p.add_argument("--in", dest="in_path", type=Path, default=IN_PATH)
+    p.add_argument("--out", dest="out_path", type=Path, default=OUT_PATH)
+    p.add_argument("--hvg-n", type=int, default=HVG_N, help="0 = no HVG cap")
+    p.add_argument("--min-cells", type=int, default=5)
+    args = p.parse_args()
+    in_path, out_path = args.in_path, args.out_path
 
-    print(f"reading metadata from {IN_PATH}", flush=True)
-    with h5py.File(IN_PATH, "r") as f:
+    if not in_path.exists():
+        sys.exit(f"missing input: {in_path}")
+
+    print(f"reading metadata from {in_path}", flush=True)
+    with h5py.File(in_path, "r") as f:
         var_index_col = _attr_str(f["var"], "_index", "_index")
         obs_index_col = _attr_str(f["obs"], "_index", "_index")
         symbols = _decode(f[f"var/{var_index_col}"][:])
@@ -139,31 +153,35 @@ def main():
     adata = ad.AnnData(X=raw, obs=obs_df, var=var_df)
     print(f"after Ensembl mapping: {adata.shape}", flush=True)
 
-    sc.pp.filter_genes(adata, min_cells=5)
-    print(f"after filter_genes(min_cells=5): {adata.shape}", flush=True)
+    sc.pp.filter_genes(adata, min_cells=args.min_cells)
+    print(f"after filter_genes(min_cells={args.min_cells}): {adata.shape}", flush=True)
 
     # seurat_v3 fits a LOESS per batch. With Haniffa's heterogeneous donor sizes
     # the per-donor LOESS becomes ill-conditioned even after filtering tiny
     # donors. Use unbatched HVG instead (n=104k cells, plenty for stable LOESS).
-    try:
-        sc.pp.highly_variable_genes(
-            adata, n_top_genes=HVG_N, flavor="seurat_v3",
-            batch_key="donor_id", subset=True,
-        )
-        print("  HVG: batched seurat_v3 succeeded", flush=True)
-    except ValueError as exc:
-        print(f"  HVG: batched seurat_v3 failed ({exc}); falling back to unbatched", flush=True)
-        sc.pp.highly_variable_genes(
-            adata, n_top_genes=HVG_N, flavor="seurat_v3", subset=True,
-        )
-        print("  HVG: unbatched seurat_v3 succeeded", flush=True)
+    if args.hvg_n > 0:
+        try:
+            sc.pp.highly_variable_genes(
+                adata, n_top_genes=args.hvg_n, flavor="seurat_v3",
+                batch_key="donor_id", subset=True,
+            )
+            print("  HVG: batched seurat_v3 succeeded", flush=True)
+        except ValueError as exc:
+            print(f"  HVG: batched seurat_v3 failed ({exc}); falling back to unbatched", flush=True)
+            sc.pp.highly_variable_genes(
+                adata, n_top_genes=args.hvg_n, flavor="seurat_v3", subset=True,
+            )
+            print("  HVG: unbatched seurat_v3 succeeded", flush=True)
+    else:
+        print("  HVG: skipped (--hvg-n 0), keeping every filtered gene", flush=True)
     adata.var = adata.var[["feature_id", "feature_name"]]
     print(f"final shape: {adata.shape}", flush=True)
     print(f"cell_type counts:\n{adata.obs['cell_type'].value_counts()}", flush=True)
     print(f"donor counts (top 10):\n{adata.obs['donor_id'].value_counts().head(10)}", flush=True)
 
-    adata.write_h5ad(OUT_PATH, compression="gzip")
-    print(f"wrote {OUT_PATH} ({OUT_PATH.stat().st_size / 1e6:.0f} MB)", flush=True)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    adata.write_h5ad(out_path, compression="gzip")
+    print(f"wrote {out_path} ({out_path.stat().st_size / 1e6:.0f} MB)", flush=True)
 
 
 if __name__ == "__main__":

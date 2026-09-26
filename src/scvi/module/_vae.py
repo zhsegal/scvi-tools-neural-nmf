@@ -801,6 +801,7 @@ class LDVAE(VAE):
         softmax_z: bool = False,
         decorrelation_loss_weight=120,
         min_cor=0,
+        decor_center: bool = False,
         **kwargs,
     ):
         from scvi.nn import Encoder, LinearDecoderSCVI
@@ -856,6 +857,7 @@ class LDVAE(VAE):
         self.weights_positive = weights_positive
         self.decorrelation_loss_weight = decorrelation_loss_weight
         self.min_cor = min_cor
+        self.decor_center = decor_center
         
         
     def generative(self, z, *args, **kwargs):
@@ -876,11 +878,7 @@ class LDVAE(VAE):
         """Extract per-gene weights in the linear decoder."""
         # This is BW, where B is diag(b) batch norm, W is weight matrix
         if self.use_batch_norm is True:
-            if self.weights_positive:
-                w = self.decoder.factor_regressor.fc_layers[0][0].X_layer.weight
-                w = torch.nn.functional.softplus(w)
-            else:
-                w = self.decoder.factor_regressor.fc_layers[0][0].weight
+            w = self._positive_loadings()
             bn = self.decoder.factor_regressor.fc_layers[0][1]
             sigma = torch.sqrt(bn.running_var + bn.eps)
             gamma = bn.weight
@@ -888,11 +886,7 @@ class LDVAE(VAE):
             b_identity = torch.diag(b)
             loadings = torch.matmul(b_identity, w)
         else:
-            if self.weights_positive:
-                loadings = self.decoder.factor_regressor.fc_layers[0][0].X_layer.weight
-                loadings = torch.nn.functional.softplus(loadings)
-            else:
-                loadings = self.decoder.factor_regressor.fc_layers[0][0].weight
+            loadings = self._positive_loadings()
 
         loadings = loadings.detach().cpu().numpy()
         if self.n_batch > 1 and not self.weights_positive:
@@ -927,10 +921,93 @@ class LDVAE(VAE):
 
         return (max_support / min_support) - 1
 
+    def _positive_loadings(self):
+        """Raw non-negative loadings [G, K] (before BN scaling). Handles the structural decoder
+        (``SemanticPositiveLinear``, which has no ``.weight``)."""
+        layer = self.decoder.factor_regressor.fc_layers[0][0]
+        x = layer.X_layer if self.weights_positive else layer
+        if hasattr(x, "effective_weight"):
+            return x.effective_weight()
+        return torch.nn.functional.softplus(x.weight) if self.weights_positive else x.weight
+
+    @torch.inference_mode()
+    def loadings_for_genes(self, semantic_map_new) -> np.ndarray:
+        """Zero-shot loadings [G_new, K] for genes absent from the training gene set.
+
+        Only the structural decoder can do this: ``W = softplus(s_k cos(S, alpha_k) - b_k)`` is a
+        function of the frozen gene embedding, so a gene that was never seen still has a row. The
+        threshold ``b_k`` is held at its training-gene value (see ``SemanticPositiveLinear.b_eff``).
+        """
+        mode = getattr(self, "decoder_mode", "penalty")
+        if mode == "additive":
+            return self.decoder.betas_for(semantic_map_new).detach().cpu().numpy()
+        if mode != "structural":
+            raise ValueError(
+                "loadings_for_genes() requires decoder_mode='structural' or 'additive'; a free-W "
+                "decoder has no row for an unseen gene."
+            )
+        if self.use_batch_norm is True:
+            raise ValueError(
+                "loadings_for_genes() requires use_batch_norm=False: the decoder BatchNorm is over "
+                "the gene axis, so unseen genes have no running statistics."
+            )
+        layer = self.decoder.factor_regressor.fc_layers[0][0].X_layer
+        return layer.weights_for(semantic_map_new).detach().cpu().numpy()
+
+    @torch.inference_mode()
+    def get_factor_usage(self, z):
+        """Gauge-invariant per-factor amplitude and effective number of factors.
+
+        ``px_scale = softmax_genes(W z + offset)``, so adding a constant to a column of ``W`` has no
+        effect on the likelihood, and rescaling column ``k`` by ``c`` while scaling ``z_k`` by ``1/c``
+        has none either. The identifiable amplitude of factor ``k`` is therefore
+
+            u_k = std_cells(z_k) * std_genes(W[:, k])
+
+        Using an L1/L2 column norm instead would count the softmax **null direction**: a near-constant
+        column looks huge while contributing almost nothing, which is exactly the pathology of the
+        structural decoder's "unknown gene" dump factor. Any usage-based metric or regularizer must use
+        the spread, not the norm.
+
+        Parameters
+        ----------
+        z
+            Cells x K latent representation (posterior means).
+
+        Returns
+        -------
+        dict with ``usage`` [K] (normalized to sum 1), ``amplitude`` [K] (unnormalized u_k),
+        ``z_std`` [K], ``w_std`` [K], ``w_null_ratio`` [K] (``mean_genes/std_genes``, >1 means the
+        column lives mostly in the softmax kernel), ``entropy``, ``eff_n_factors`` = ``exp(entropy)``.
+        """
+        z = torch.as_tensor(np.asarray(z), dtype=torch.float32) if not torch.is_tensor(z) else z.float()
+        W = self._positive_loadings().detach().cpu()
+        if W.shape[1] != z.shape[1]:
+            raise ValueError(f"loadings have {W.shape[1]} factors but z has {z.shape[1]}")
+        w_std, w_mean = W.std(0), W.mean(0)
+        amp = z.std(0).cpu() * w_std
+        p = amp / amp.sum().clamp(min=1e-12)
+        entropy = -(p * (p + 1e-12).log()).sum()
+        return {
+            "usage": p.numpy(),
+            "amplitude": amp.numpy(),
+            "z_std": z.std(0).cpu().numpy(),
+            "w_std": w_std.numpy(),
+            "w_null_ratio": (w_mean / w_std.clamp(min=1e-12)).numpy(),
+            "entropy": float(entropy),
+            "eff_n_factors": float(entropy.exp()),
+        }
+
     def decorrelation_loss(self, W):
-        # row_sum_loss = self.row_min_max_ratio(W.T, eps=1e-8)
-        W_normalized = torch.nn.functional.normalize(W, p=2, dim=1)
-        gram = W_normalized @ W_normalized.T
+        # factor-factor (dim=0 -> [K,K]) for the structural decoder; else gene-gene (dim=1 -> [G,G])
+        dim = 0 if getattr(self, "_decor_factor_factor", False) else 1
+        if dim == 0 and getattr(self, "decor_center", False):
+            # every structural column carries a large positive softplus floor, so raw column cosines
+            # are dominated by that shared floor and the term mostly pushes the floor down instead of
+            # decorrelating anything. Centering makes it act on the identifiable part of the column.
+            W = W - W.mean(dim=0, keepdim=True)
+        W_normalized = torch.nn.functional.normalize(W, p=2, dim=dim)
+        gram = W_normalized.T @ W_normalized if dim == 0 else W_normalized @ W_normalized.T
         off_diag = gram - torch.eye(gram.shape[0], device=W.device)
         cor_loss = (off_diag**2).mean()
 
@@ -938,14 +1015,18 @@ class LDVAE(VAE):
         # row_sum_loss = torch.clamp(row_sum_loss, min=0.3)
         return cor_loss  # + row_sum_loss * 1e-2
 
-    def loss(self, *args, **kwargs):
-        loss_output = super().loss(*args, **kwargs)
+    def loss(self, *args, kl_weight: float = 1.0, **kwargs):
+        # `kl_weight` must be a named parameter: scvi's TrainingPlan only passes the KL-warmup weight
+        # when "kl_weight" appears in `signature(module.loss)`, so a bare (*args, **kwargs) silently
+        # trained every LDVAE / SemanticLDVAE at kl_weight=1 from epoch 0 (n_epochs_kl_warmup no-op).
+        loss_output = super().loss(*args, kl_weight=kl_weight, **kwargs)
         if self.decorrelation_loss_weight != 0 and self.weights_positive:
-            w = self.decoder.factor_regressor.fc_layers[0][0].X_layer.weight
-            if self.weights_positive:
-                w = torch.nn.functional.softplus(w)
-            decor_loss = self.decorrelation_loss(w)
-
+            decor_loss = self.decorrelation_loss(self._positive_loadings())
+            # NOTE: (off_diag**2).mean() is taken over K^2 entries for the structural decoder vs G^2
+            # for the penalty one, so the same `decorrelation_loss_weight` means very different things
+            # in the two modes (measured on haniffa_cd8: 0.9 vs 13.7 against an ELBO of ~460). Logged
+            # so the asymmetry is visible in the training curves rather than inferred.
+            loss_output.extra_metrics["decorrelation_loss"] = decor_loss
             object.__setattr__(loss_output, "loss", loss_output.loss + decor_loss * self.decorrelation_loss_weight)
         return loss_output
 
@@ -979,6 +1060,36 @@ class SemanticLDVAE(LDVAE):
         jaccard_topk: int = 10,               # jaccard: neighbors per gene (k)
         jaccard_temp: float = 0.1,            # jaccard: sigmoid/logit temperature (T)
         jaccard_relax: str = 'soft',          # jaccard: soft | contrastive | softsort_jml | lovasz | hard
+        decoder_mode: str = 'penalty',        # 'penalty' (all loss_mode terms) | 'structural' (embedding-parameterized W)
+        factor_temp: float = 1.0,             # structural: tau in softplus(S @ alpha.T / tau - b); 'raw' scale_mode only
+        alpha_init: str = 'kmeans',           # structural: 'kmeans' | 'kmeans_expr' | 'random' factor-embedding init
+        alpha_init_weights: torch.Tensor | None = None,  # structural: per-gene k-means weights for 'kmeans_expr'
+        learn_alpha: bool = True,             # structural: whether alpha is trainable
+        scale_mode: str = 'raw',              # structural: 'raw' (||alpha|| free) | 'decoupled' (bounded s_k)
+        logit_scale_init: float = 15.0,       # structural: initial s_k in decoupled mode
+        logit_scale_min: float = 5.0,
+        logit_scale_max: float = 30.0,
+        learn_scale: bool = True,
+        b_mode: str = 'free',                 # structural: 'free' | 'quantile' (breadth as an explicit knob)
+        b_quantile: float = 0.98,
+        b_slack: float = 0.0,
+        b_detach: bool = True,                # structural: detach the quantile threshold (see below)
+        proj_dim: int | None = None,          # structural: learned [D, proj_dim] map applied to S
+        missing_residual: bool = False,       # structural: free bounded logits for vocab-missing genes
+        missing_residual_max: float = 3.0,
+        usage_balance_weight: float = 0.0,    # structural: anti-collapse term on gauge-invariant usage
+        usage_balance_mode: str = 'entropy',  # 'entropy' | 'switch'
+        gate_mode: str | None = None,         # structural: None | 'gene' | 'gene_factor' L0 gates on W
+        gate_l0_weight: float = 5.0,          # structural: weight on the expected open-gate fraction
+        gate_init: float = 3.0,               # structural: initial gate logit (open)
+        activity: str | None = None,          # 'signed' (z) | 'softplus' (h = softplus(z) >= 0)
+        background_init: torch.Tensor | None = None,  # additive: initial background logits [G]
+        logit_norm: str | None = None,        # additive: None | 'std' (per-factor cosine standardisation)
+        min_eff_genes: float = 0.0,           # additive: width floor m on each program's effective genes
+        width_weight: float = 0.0,            # additive: weight on mean_k relu(log m - log eff_k)^2
+        alpha_init_centers: torch.Tensor | None = None,  # alpha_init='nmf': [K, D] initial directions
+        residual: bool = False,               # structural/additive: free per-gene x factor logit residual
+        residual_weight: float = 0.0,         # weight on mean|residual| (0 = unpenalized, i.e. free programs)
         **kwargs,
     ):
         if "weights_positive" not in kwargs:
@@ -986,6 +1097,12 @@ class SemanticLDVAE(LDVAE):
             
         super().__init__(n_input=n_input, **kwargs)
 
+        # `semantic_map` round-trips through `init_params_`, and `BaseModelClass.load` reads that
+        # pickle with `map_location=<accelerator device>` — so on reload it arrives on cuda while
+        # everything derived from `adata` (e.g. `alpha_init_weights`) is on cpu, and the mixed-device
+        # indexing below raised. Buffers are moved to the accelerator later anyway, so pin the whole
+        # init to cpu: same result, and load no longer fails into a silent retrain.
+        semantic_map = semantic_map.detach().cpu()
         self.register_buffer("semantic_map", semantic_map)
         self.coherence_weight = coherence_weight
         self.loss_mode = loss_mode
@@ -1075,17 +1192,209 @@ class SemanticLDVAE(LDVAE):
             _L = torch.eye(_A.shape[0], device=_A.device) - _dinv.unsqueeze(1) * _A * _dinv.unsqueeze(0)
             self.register_buffer("sem_laplacian", _L, persistent=False)
 
+        # --- Structural decoder: parameterize loadings as W = softplus(S @ alpha.T / tau - b) ---
+        # --- Additive decoder: rate = beta_0 + sum_k h_k beta_k, beta_k = softmax_g(s_k cos) ---
+        self.decoder_mode = decoder_mode
+        self._decor_factor_factor = decoder_mode in ('structural', 'additive')
+        self.usage_balance_weight = usage_balance_weight
+        self.usage_balance_mode = usage_balance_mode
+        self.gate_mode = gate_mode
+        self.gate_l0_weight = gate_l0_weight
+        self.min_eff_genes = float(min_eff_genes)
+        self.width_weight = float(width_weight)
+        self.residual = bool(residual)
+        self.residual_weight = float(residual_weight)
+        if residual and decoder_mode not in ('structural', 'additive'):
+            raise ValueError("residual requires decoder_mode='structural' or 'additive'")
+        if decoder_mode != 'additive' and (logit_norm is not None or width_weight):
+            raise ValueError("logit_norm / width_weight require decoder_mode='additive'")
+        if width_weight and min_eff_genes <= 1:
+            raise ValueError("width_weight needs min_eff_genes > 1")
+        if decoder_mode not in ('penalty', 'structural', 'additive'):
+            raise ValueError(
+                f"decoder_mode must be 'penalty', 'structural' or 'additive', got {decoder_mode!r}"
+            )
+        if usage_balance_mode not in ('entropy', 'switch'):
+            raise ValueError(f"usage_balance_mode must be 'entropy' or 'switch', got {usage_balance_mode!r}")
+        if gate_mode is not None and decoder_mode != 'structural':
+            raise ValueError("gate_mode requires decoder_mode='structural'")
+        # the additive decoder mixes programs in rate space, which needs non-negative activities
+        activity = activity or ('softplus' if decoder_mode == 'additive' else 'signed')
+        if activity not in ('signed', 'softplus'):
+            raise ValueError(f"activity must be 'signed' or 'softplus', got {activity!r}")
+        if decoder_mode == 'additive' and activity != 'softplus':
+            raise ValueError("decoder_mode='additive' requires activity='softplus'")
+        self.activity = activity
+        if decoder_mode in ('structural', 'additive'):
+            from sklearn.cluster import KMeans
+
+            from scvi.nn._base_components import SemanticAdditiveDecoder, SemanticPositiveLinear
+
+            # the semantic penalty is not used at all in these modes (the embedding is baked into
+            # the decoder), so say so instead of letting these silently do nothing
+            ignored = [
+                name for name, value, default in (
+                    ("loss_mode", loss_mode, 'centroid'),
+                    ("coherence_weight", coherence_weight, 10.0),
+                    ("n_gene_sample", n_gene_sample, 1024),
+                    ("center_similarity", center_similarity, False),
+                    ("neighbor_topk", neighbor_topk, None),
+                    ("target_eig_rank", target_eig_rank, None),
+                    ("mask_semantic_missing", mask_semantic_missing, False),
+                ) if value != default
+            ]
+            if ignored:
+                logger.warning(
+                    f"decoder_mode={decoder_mode!r} ignores the semantic-penalty settings "
+                    f"{ignored} (no gene-gene loss term exists in this mode)."
+                )
+            if scale_mode == 'decoupled' and factor_temp != 1.0:
+                logger.warning(
+                    f"factor_temp={factor_temp} is ignored when scale_mode='decoupled' — tau and "
+                    "||alpha|| are the same knob, which is why the raw mode's sharpness ran away."
+                )
+
+            K = self.n_latent
+            if alpha_init in ('kmeans', 'kmeans_expr'):
+                S = torch.nn.functional.normalize(semantic_map.float(), p=2, dim=1)
+                Sv = S[valid].cpu().numpy()
+                w = None
+                if alpha_init == 'kmeans_expr':
+                    if alpha_init_weights is None:
+                        raise ValueError("alpha_init='kmeans_expr' requires alpha_init_weights [G]")
+                    w = alpha_init_weights.detach().cpu().float()
+                    if w.numel() != semantic_map.shape[0]:
+                        raise ValueError(
+                            f"alpha_init_weights has {w.numel()} entries, expected {semantic_map.shape[0]}"
+                        )
+                    w = w[valid].clamp(min=1e-6).numpy()
+                centers = KMeans(n_clusters=K, random_state=0, n_init=10).fit(
+                    Sv, sample_weight=w
+                ).cluster_centers_
+                a0 = torch.nn.functional.normalize(
+                    torch.as_tensor(centers, dtype=torch.float32), p=2, dim=1
+                )
+            elif alpha_init == 'nmf':
+                if alpha_init_centers is None:
+                    raise ValueError("alpha_init='nmf' requires alpha_init_centers [K, D]")
+                a0 = torch.nn.functional.normalize(
+                    torch.as_tensor(alpha_init_centers, dtype=torch.float32).cpu(), p=2, dim=1
+                )
+            elif alpha_init == 'random':
+                a0 = None
+            else:
+                raise ValueError(
+                    f"alpha_init must be 'kmeans', 'kmeans_expr', 'nmf' or 'random', got {alpha_init!r}"
+                )
+            if decoder_mode == 'additive':
+                if self.use_batch_norm:
+                    raise ValueError("decoder_mode='additive' requires use_batch_norm=False")
+                self.decoder = SemanticAdditiveDecoder(
+                    K, n_input, semantic_map, n_cat_list=[self.n_batch],
+                    background_init=background_init, alpha_init=a0, logit_norm=logit_norm,
+                    residual=residual,
+                    scale_mode=scale_mode, logit_scale_init=logit_scale_init,
+                    logit_scale_min=logit_scale_min, logit_scale_max=logit_scale_max,
+                    learn_scale=learn_scale, proj_dim=proj_dim, tau=factor_temp,
+                )
+                topic_layer = self.decoder.topics
+            else:
+                dl = self.decoder.factor_regressor.fc_layers[0][0]
+                dl.X_layer = SemanticPositiveLinear(
+                    semantic_map, K, tau=factor_temp, alpha_init=a0,
+                    scale_mode=scale_mode, logit_scale_init=logit_scale_init,
+                    logit_scale_min=logit_scale_min, logit_scale_max=logit_scale_max,
+                    learn_scale=learn_scale, b_mode=b_mode, b_quantile=b_quantile, b_slack=b_slack,
+                    b_detach=b_detach, proj_dim=proj_dim,
+                    missing_residual=missing_residual, missing_residual_max=missing_residual_max,
+                    bias=kwargs.get("bias", False), gate_mode=gate_mode, gate_init=gate_init,
+                    full_residual=residual,
+                )
+                topic_layer = dl.X_layer
+            if not learn_alpha:
+                topic_layer.alpha.requires_grad_(False)
+
+    def load_state_dict(self, state_dict, strict: bool = True):
+        """Tolerate the two intentional schema changes to the structural decoder.
+
+        ``X_layer.S`` used to be a persistent buffer (~11 MB of a 38 MB checkpoint) and is now rebuilt
+        from ``semantic_map``; and the new ``scale_mode``/``b_mode``/residual/bias parameters are absent
+        from older checkpoints. Both are handled narrowly rather than with ``strict=False``, which would
+        also hide genuine mismatches.
+        """
+        state_dict = dict(state_dict)
+        own = self.state_dict()
+        for key in [k for k in state_dict if k not in own and k.endswith("X_layer.S")]:
+            state_dict.pop(key)
+            logger.info(f"dropping legacy persistent buffer {key} (now rebuilt from semantic_map)")
+        missing = [k for k in own if k not in state_dict]
+        if missing:
+            logger.info(f"keeping initialized values for parameters absent from the checkpoint: {missing}")
+            for k in missing:
+                state_dict[k] = own[k]
+        return super().load_state_dict(state_dict, strict=strict)
+
+    def generative(self, z, *args, **kwargs):
+        # 'softplus' activities: the decoder sees h = softplus(z) >= 0, so a factor can only add its
+        # program (log-linear: raise its genes; additive: add counts), never encode "below baseline".
+        if getattr(self, "activity", "signed") == "softplus":
+            z = torch.nn.functional.softplus(z)
+        return super().generative(z, *args, **kwargs)
+
+    def _positive_loadings(self):
+        if getattr(self, "decoder_mode", "penalty") == "additive":
+            return self.decoder.beta()
+        return super()._positive_loadings()
+
+    def _topic_layer(self):
+        if self.decoder_mode == "additive":
+            return self.decoder.topics
+        return self.decoder.factor_regressor.fc_layers[0][0].X_layer
+
+    @torch.inference_mode()
+    def prior_loadings(self) -> np.ndarray:
+        """Loadings as the embedding alone defines them: ungated W (structural) or β (additive).
+
+        :meth:`loadings_for_genes` on the training genes must reproduce this exactly -- the check
+        that the decoder really is a function of the semantic map.
+        """
+        if self.decoder_mode == "additive":
+            return self.decoder.beta_prior().detach().cpu().numpy()
+        if self.decoder_mode != "structural":
+            raise ValueError("prior_loadings() needs decoder_mode='structural' or 'additive'")
+        layer = self._topic_layer()
+        w = layer.prior_weight() if layer.full_residual is not None else layer.ungated_weight()
+        return w.detach().cpu().numpy()
+
+    def residual_mass(self):
+        """Share of each program's mass the residual moved off the embedding prior (total variation
+        between column-normalized final and prior loadings), mean over factors; 0 without residual."""
+        if self.decoder_mode == "additive":
+            full, prior = self.decoder.beta(), self.decoder.beta_prior()
+        else:
+            layer = self._topic_layer()
+            full, prior = layer.ungated_weight(), layer.prior_weight()
+            full = full / full.sum(0, keepdim=True).clamp_min(1e-12)
+            prior = prior / prior.sum(0, keepdim=True).clamp_min(1e-12)
+        return 0.5 * (full - prior).abs().sum(0).mean()
+
+    @torch.inference_mode()
+    def logit_scale(self) -> np.ndarray:
+        """Per-factor sharpness s_k in force (structural / additive)."""
+        return self._topic_layer().logit_scale().detach().cpu().numpy()
+
+    @torch.inference_mode()
+    def gate_open_fraction(self) -> float | None:
+        """Fraction of structural loadings whose gate is open (eval gate > 0), or None."""
+        g = self._topic_layer().gates() if self.decoder_mode == "structural" else None
+        return None if g is None else float((g > 0).float().mean())
+
     def get_effective_loadings(self):
         """
         Extracts the effective weights used for prediction.
         Math: W_effective = W_raw * (Gamma / Sigma)
         """
-        layer = self.decoder.factor_regressor.fc_layers[0][0]
-        
-        if self.weights_positive:
-             w_raw = torch.nn.functional.softplus(layer.X_layer.weight)
-        else:
-             w_raw = torch.nn.functional.softplus(layer.weight)
+        w_raw = self._positive_loadings()
 
         if self.use_batch_norm:
             bn = self.decoder.factor_regressor.fc_layers[0][1]
@@ -1137,7 +1446,84 @@ class SemanticLDVAE(LDVAE):
             parts.append(p)
         return torch.cat(parts, dim=0)
 
-    def loss(self, *args, **kwargs):
+    def _add_usage_balance(self, loss_output, *args, **kwargs):
+        """Anti-collapse term on the *gauge-invariant* factor usage.
+
+        ``u_k = std_cells(z_k) * std_genes(W_k)``. The gene-side term must be the spread, not an L1/L2
+        column norm: under the ``softmax_genes`` link a near-constant column is pure null space, so an
+        L1-based balance loss is satisfied by inflating that null space — it would optimize the
+        pathology instead of curing it.
+
+        Two forms, both minimized at uniform usage:
+        ``'entropy'``  subtracts H(p) (max ln K), the marginal-entropy pattern also used by
+                       SemanticSCVIVA's gate;
+        ``'switch'``   the Switch-Transformer auxiliary load-balance loss K * sum_k f_k P_k (f = hard
+                       argmax share, detached; P = mean soft share), == 1 at balance.
+
+        Gated by ``semantic_loss_scale`` so ``SemanticWarmupCallback`` finally does something in
+        structural mode: balancing from epoch 0 gives K equally-used *garbage* factors, so the factor
+        directions must be allowed to form first.
+        """
+        inference_outputs = kwargs.get("inference_outputs")
+        if inference_outputs is None and len(args) > 1:
+            inference_outputs = args[1]
+        qz = inference_outputs.get(MODULE_KEYS.QZ_KEY) if inference_outputs else None
+        if qz is None:
+            return loss_output
+        z = qz.loc
+        W = self._positive_loadings()
+        amp = z.std(0) * W.std(0)                                   # [K], both terms gauge-invariant
+        p = amp / amp.sum().clamp(min=1e-8)
+        entropy = -(p * (p + 1e-8).log()).sum()
+        if self.usage_balance_mode == 'entropy':
+            term = -entropy                                          # maximize H(p)
+        else:
+            f = torch.nn.functional.one_hot(
+                W.argmax(dim=1), num_classes=W.shape[1]
+            ).float().mean(0).detach()
+            term = W.shape[1] * (f * p).sum()
+        weighted = self.semantic_loss_scale * self.usage_balance_weight * term
+        loss_output.extra_metrics["usage_entropy"] = entropy
+        loss_output.extra_metrics["effective_k"] = entropy.exp()
+        loss_output.extra_metrics["max_usage_share"] = p.max()
+        object.__setattr__(loss_output, "loss", loss_output.loss + weighted)
+        return loss_output
+
+    def loss(self, *args, kl_weight: float = 1.0, **kwargs):
+        # named `kl_weight` for the same reason as LDVAE.loss (KL warmup is otherwise never applied)
+        kwargs["kl_weight"] = kl_weight
+        # Structural / additive decoders: the embedding is baked into the decoder, so no gene-gene
+        # penalty term. Parent LDVAE.loss already adds ELBO + (factor-factor) decorrelation.
+        if getattr(self, "decoder_mode", "penalty") in ("structural", "additive"):
+            loss_output = super().loss(*args, **kwargs)
+            if self.decoder_mode == "structural" and getattr(self, "usage_balance_weight", 0.0):
+                loss_output = self._add_usage_balance(loss_output, *args, **kwargs)
+            if getattr(self, "gate_mode", None) is not None and self.gate_l0_weight:
+                # gated by semantic_loss_scale so SemanticWarmupCallback lets the factor directions
+                # form before pruning starts: gating from epoch 0 prunes against random directions
+                pen = self._topic_layer().l0_penalty()
+                loss_output.extra_metrics["gate_open_frac"] = pen
+                object.__setattr__(loss_output, "loss", loss_output.loss
+                                   + self.semantic_loss_scale * self.gate_l0_weight * pen)
+            if getattr(self, "residual", False):
+                l1 = self._topic_layer().residual_l1() if self.decoder_mode == "structural" \
+                    else self.decoder.residual_l1()
+                loss_output.extra_metrics["residual_l1"] = l1
+                loss_output.extra_metrics["residual_mass"] = self.residual_mass().detach()
+                if self.residual_weight:
+                    object.__setattr__(loss_output, "loss", loss_output.loss
+                                       + self.semantic_loss_scale * self.residual_weight * l1)
+            if self.decoder_mode == "additive" and getattr(self, "width_weight", 0.0):
+                # width floor: a program that concentrates on 1-2 genes (an alpha aligned with one
+                # gene's embedding) is penalized until it spans >= min_eff_genes genes
+                eff = self.decoder.eff_genes()
+                pen = torch.relu(math.log(self.min_eff_genes) - eff.log()).pow(2).mean()
+                loss_output.extra_metrics["min_eff_genes"] = eff.min()
+                loss_output.extra_metrics["width_pen"] = pen
+                object.__setattr__(loss_output, "loss", loss_output.loss
+                                   + self.semantic_loss_scale * self.width_weight * pen)
+            return loss_output
+
         loss_output = super().loss(*args, **kwargs) # get original LDVAE loss
 
         # --- FIX: Use Effective Loadings instead of Raw Weights ---

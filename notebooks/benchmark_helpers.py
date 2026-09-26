@@ -6,10 +6,10 @@ parameters from the notebook), an ``_ScviAdapter`` to side-step adata-UUID
 collisions between scvi models, and ``build_report`` to render a single
 self-contained HTML from the artifacts ``SemanticBenchmark`` writes.
 
-The heavy benchmarking machinery (``SemanticBenchmark``, ``ClaudeCLIScorer``,
-``train_schpf_model``/``train_nmf_model``) lives in sibling modules
-(``benchmarking.py``, ``llm_scorers.py``, ``train_schpf.py``) so the notebook
-imports them directly when needed.
+The LLM judges live in ``llm_scorers.py`` and the baseline trainers in
+``train_schpf.py`` / ``train_cnmf.py``, so the notebook imports them directly when needed.
+The retired ``SemanticBenchmark`` class is at ``archive/benchmarking.py``; nothing here
+depends on it any more.
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ import pandas as pd
 import torch
 
 from scvi.external import SemanticSCVIVA
-from scvi.model import LinearSCVI
+from scvi.model import SCVI, LinearSCVI
 from scvi.model._semantic_scvi import SemanticSCVI
 
 
@@ -38,14 +38,19 @@ from scvi.model._semantic_scvi import SemanticSCVI
 
 GENEFORMER_REPO_ID = "ctheodoris/Geneformer"
 GENEFORMER_TOKEN_DICT_PATH = "geneformer/token_dictionary_gc104M.pkl"
+# symbol -> Ensembl gene id; Geneformer's token dict is Ensembl-keyed, but spatial panels
+# (Xenium, CosMx, MERSCOPE) ship HGNC symbols as var_names.
+GENEFORMER_NAME_ID_PATH = "geneformer/gene_name_id_dict_gc104M.pkl"
 
 
 def build_geneformer_semantic_map(
     adata,
     *,
     var_id_key: str | None = None,
+    symbol_key: str | None = None,
     model_id: str = GENEFORMER_REPO_ID,
     fill_missing: str = "zero",
+    min_coverage: float = 0.5,
     device: str | torch.device = "cpu",
     return_mask: bool = False,
 ):
@@ -56,6 +61,12 @@ def build_geneformer_semantic_map(
     ``model.bert.embeddings.word_embeddings.weight`` (shape 20275 x 1152) — no
     forward pass, no aggregation, no fine-tuning. First call downloads
     Geneformer to the HF cache (~415 MB); subsequent calls are instant.
+
+    Lookup is tried twice per gene: the id verbatim against the (Ensembl-keyed) token
+    dict, then the symbol through Geneformer's own ``gene_name_id_dict`` -> Ensembl ->
+    token dict. Symbols come from ``adata.var[symbol_key]`` when given, else the ids
+    themselves. Coverage is printed and anything below ``min_coverage`` raises: a
+    silently all-zero map disables the semantic prior without any error.
     """
     if fill_missing not in ("zero", "raise"):
         raise ValueError(f"fill_missing must be 'zero' or 'raise', got {fill_missing!r}")
@@ -65,12 +76,19 @@ def build_geneformer_semantic_map(
 
     snap_dir = snapshot_download(
         repo_id=model_id,
-        allow_patterns=["config.json", "model.safetensors", GENEFORMER_TOKEN_DICT_PATH],
+        allow_patterns=[
+            "config.json",
+            "model.safetensors",
+            GENEFORMER_TOKEN_DICT_PATH,
+            GENEFORMER_NAME_ID_PATH,
+        ],
     )
 
     tdict_path = os.path.join(snap_dir, GENEFORMER_TOKEN_DICT_PATH)
     with open(tdict_path, "rb") as f:
         token_dict: dict[str, int] = pickle.load(f)
+    with open(os.path.join(snap_dir, GENEFORMER_NAME_ID_PATH), "rb") as f:
+        name_id: dict[str, str] = pickle.load(f)
 
     model = BertForMaskedLM.from_pretrained(snap_dir).eval()
     weights = model.bert.embeddings.word_embeddings.weight.detach().to(device)
@@ -80,18 +98,32 @@ def build_geneformer_semantic_map(
         if var_id_key is not None
         else adata.var_names.astype(str).tolist()
     )
+    symbols = adata.var[symbol_key].astype(str).tolist() if symbol_key is not None else gene_ids
 
     n_genes = len(gene_ids)
     semantic_map = torch.zeros(n_genes, weights.shape[1], dtype=weights.dtype, device=device)
     mask = torch.zeros(n_genes, dtype=torch.bool, device=device)
     missing: list[tuple[int, str]] = []
-    for i, gene in enumerate(gene_ids):
+    n_via_symbol = 0
+    for i, (gene, sym) in enumerate(zip(gene_ids, symbols, strict=True)):
         tid = token_dict.get(gene)
+        if tid is None:
+            tid = token_dict.get(name_id.get(sym, ""))
+            if tid is not None:
+                n_via_symbol += 1
         if tid is None:
             missing.append((i, gene))
             continue
         semantic_map[i] = weights[tid]
         mask[i] = True
+
+    n_mapped = n_genes - len(missing)
+    print(
+        f"Geneformer: {n_mapped}/{n_genes} genes mapped ({100 * n_mapped / n_genes:.1f}%), "
+        f"{n_via_symbol} via symbol->Ensembl, {len(missing)} zero-filled"
+    )
+    if missing:
+        print("  unmapped (first 10):", ", ".join(g for _, g in missing[:10]))
 
     if missing and fill_missing == "raise":
         sample = ", ".join(g for _, g in missing[:5])
@@ -99,20 +131,201 @@ def build_geneformer_semantic_map(
             f"{len(missing)}/{n_genes} genes missing from Geneformer token dict "
             f"(first 5: {sample})"
         )
+    if n_mapped / n_genes < min_coverage:
+        raise ValueError(
+            f"Geneformer coverage {n_mapped}/{n_genes} below min_coverage={min_coverage}. "
+            "adata.var ids/symbols probably do not match Geneformer's Ensembl token dict — "
+            "pass var_id_key/symbol_key. A zero-filled map silently disables the semantic prior."
+        )
 
     return (semantic_map, mask) if return_mask else semantic_map
 
 
-def get_or_build_geneformer_map(adata, cache_path, **kwargs):
-    """Load cached semantic map if it exists, else build and cache."""
+def _gene_signature(adata):
+    """sha1 of the gene order — the cache key a semantic map actually depends on."""
+    import hashlib
+
+    return hashlib.sha1("\n".join(map(str, adata.var_names)).encode()).hexdigest()[:12]
+
+
+def get_or_build_geneformer_map(adata, cache_path, *, check_genes=True, **kwargs):
+    """Load cached semantic map if it exists, else build and cache.
+
+    The cache used to be keyed on the file path alone, so changing the gene set (different HVG
+    selection, vocabulary-restricted subset, ...) silently returned a map whose rows no longer line up
+    with ``adata.var_names`` — a misalignment that produces plausible-looking garbage rather than an
+    error. Maps are now stored as ``{"map": tensor, "genes": [...]}`` and validated on load; legacy
+    bare-tensor caches are accepted with a shape check and a warning.
+    """
     cache_path = Path(cache_path)
     if cache_path.exists():
         print(f"Loading cached Geneformer map from {cache_path}")
-        return torch.load(cache_path, weights_only=False)
+        obj = torch.load(cache_path, weights_only=False)
+        if isinstance(obj, dict) and "map" in obj:
+            if check_genes and list(obj.get("genes", [])) != list(map(str, adata.var_names)):
+                raise ValueError(
+                    f"{cache_path} was built for a different gene set "
+                    f"({len(obj.get('genes', []))} genes) than this adata ({adata.n_vars}). "
+                    "Use a new cache filename rather than reusing this one."
+                )
+            return obj["map"]
+        if obj.shape[0] != adata.n_vars:
+            raise ValueError(
+                f"{cache_path} has {obj.shape[0]} rows but adata has {adata.n_vars} genes"
+            )
+        print("  (legacy cache without gene names — row alignment is assumed, not verified)")
+        return obj
     print(f"Building Geneformer map (will cache to {cache_path})")
     semantic_map = build_geneformer_semantic_map(adata, **kwargs)
-    torch.save(semantic_map, cache_path)
+    torch.save({"map": semantic_map, "genes": list(map(str, adata.var_names))}, cache_path)
     return semantic_map
+
+
+def vocab_coverage_mask(adata, **kwargs):
+    """Boolean mask [n_vars] of genes present in the Geneformer vocabulary.
+
+    Genes outside the vocabulary get an all-zero embedding row, and in ``decoder_mode='structural'``
+    every one of them ends up with the *identical* loading row ``softplus(-b)``. On haniffa_cd8 that
+    was 450 of 2500 HVGs (18%), and the model's response was to drive one factor's threshold negative
+    so that factor became a broad, near-constant dump for all of them — burning 1 of 10 factors and
+    taking 45% of the total amplitude. Select HVGs within this mask to avoid the situation entirely.
+    """
+    kwargs.setdefault("fill_missing", "zero")
+    kwargs.setdefault("min_coverage", 0.0)
+    _, mask = build_geneformer_semantic_map(adata, return_mask=True, **kwargs)
+    return np.asarray(mask, bool)
+
+
+class LoadingsOnlyAdapter:
+    """Wrap a bare loading matrix as a model-like object for the loadings-based modalities.
+
+    Used for the **data-free control**: build ``W = softplus(s * cos(S, alpha0))`` with ``alpha0`` =
+    k-means centroids of the gene embedding and no expression data anywhere. mod4/mod6 score
+    ``L[f].nlargest(30)``, which for a structural decoder is literally "the 30 genes nearest alpha_f",
+    so this control measures how much of the biology score is the embedding prior rather than the
+    data. No published benchmark of embedding-informed factor models runs it.
+
+    Only ``get_loadings()`` is available; ``get_latent_representation()`` raises, so modalities that
+    need cells (2, 5, 7, 8) must skip this arm.
+    """
+
+    def __init__(self, loadings, name="loadings_only"):
+        self._loadings = loadings
+        self.name = name
+
+    def get_loadings(self):
+        return self._loadings
+
+    def get_latent_representation(self, *args, **kwargs):
+        raise NotImplementedError(
+            f"{self.name} is a data-free control with no cell embedding — "
+            "score it on the loadings-only modalities (1, 4, 6)."
+        )
+
+
+def kmeans_only_loadings(semantic_map, var_names, n_latent=10, *, logit_scale=15.0,
+                         b_quantile=0.98, seed=0, fit_mask=None):
+    """Data-free structural loadings: spherical k-means on the embedding, no training at all.
+
+    ``fit_mask`` restricts which rows the centroids and the threshold quantile are fit on, while
+    loadings are still returned for every row. Pass the held-out-gene split's ``train_mask`` when
+    using this as a zero-shot control: centroids fit on all rows would have seen the held-out genes'
+    embedding vectors, which is a (mild, but real) leak of the gene set being predicted.
+    """
+    from sklearn.cluster import KMeans
+
+    S = torch.nn.functional.normalize(torch.as_tensor(semantic_map).float(), p=2, dim=1)
+    valid = S.norm(dim=1) > 0
+    if fit_mask is not None:
+        valid = valid & torch.as_tensor(np.asarray(fit_mask, bool))
+    centers = KMeans(n_clusters=n_latent, random_state=seed, n_init=10).fit(
+        S[valid].cpu().numpy()
+    ).cluster_centers_
+    a0 = torch.nn.functional.normalize(torch.as_tensor(centers, dtype=torch.float32), p=2, dim=1)
+    logits = (S @ a0.t()) * logit_scale
+    b = torch.quantile(logits[valid], b_quantile, dim=0)
+    W = torch.nn.functional.softplus(logits - b).cpu().numpy()
+    return pd.DataFrame(W, index=list(map(str, var_names)),
+                        columns=[f"Z_{i}" for i in range(n_latent)])
+
+
+def load_benchmark_data(cfg):
+    """The benchmark notebooks' cell 3 as a function: read ``cfg["ADATA_PATH"]``, restrict to the
+    Geneformer ∩ GenePT vocabulary, subset to the gene list (or inline seurat_v3), subsample to
+    ``SUBSAMPLE_N`` cells (seed 42), and return ``(adata, maps)``.
+
+    Scripts (the Step-b sweep) must see exactly the cells and genes the notebook trains on, so a
+    config trained here reloads in the notebook under the same cache slug. Keep this in sync with
+    cell 3 of 01/02_benchmark_model_*.ipynb.
+    """
+    import scanpy as sc
+
+    adata = sc.read_h5ad(cfg["ADATA_PATH"])
+    map_gf = get_or_build_geneformer_map(adata, cfg["GENEFORMER_FULL_CACHE"])
+    map_gp = get_or_build_genept_map(adata, cfg["GENEPT_FULL_CACHE"], cfg["GENEPT_PICKLE_PATH"])
+    if cfg["RESTRICT_TO_VOCAB"]:
+        both = ((map_gf.norm(dim=1) > 0) & (map_gp.norm(dim=1) > 0)).numpy()
+        adata = adata[:, both].copy()
+        map_gf, map_gp = map_gf[torch.as_tensor(both)], map_gp[torch.as_tensor(both)]
+    keep = None
+    if cfg["GENE_LIST_PATH"] is not None:
+        genes = set(Path(cfg["GENE_LIST_PATH"]).read_text().split())
+        keep = adata.var_names.isin(genes)
+        assert keep.sum() == len(genes), f"{len(genes) - keep.sum()} listed genes are not in adata"
+    elif cfg["HVG_TOP_N"] is not None:
+        sc.pp.highly_variable_genes(adata, n_top_genes=cfg["HVG_TOP_N"], flavor=cfg["HVG_FLAVOR"],
+                                    subset=False)
+        keep = adata.var["highly_variable"].values
+    if keep is not None:
+        adata = adata[:, keep].copy()
+        map_gf, map_gp = map_gf[torch.as_tensor(keep)], map_gp[torch.as_tensor(keep)]
+    if cfg["SUBSAMPLE_N"] is not None and adata.n_obs > cfg["SUBSAMPLE_N"]:
+        sc.pp.subsample(adata, n_obs=cfg["SUBSAMPLE_N"], random_state=42)
+    maps = {"geneformer": map_gf, "genept": map_gp}
+    if cfg["SEM_EMBEDDING"] == "pca":
+        maps["pca"] = pca_gene_embedding(adata, n_comps=50, seed=0)
+    return adata, maps
+
+
+def pca_gene_embedding(adata, *, n_comps=50, layer=None, seed=0):
+    """Data-derived gene embedding: PCA gene loadings of log-normalized, scaled expression, each
+    component scaled by its standard deviation -> [G, n_comps].
+
+    The control from Ahlmann-Eltze, Huber & Anders (Nat Methods 2025), where foundation-model gene
+    embeddings did not beat PCA of the training data. Built from the very cells the model trains
+    on, so it is an optimistic bar. A pretrained embedding has to clear it to be adding knowledge
+    rather than re-deriving the data's own gene geometry.
+    """
+    import scanpy as sc
+
+    X = adata.layers[layer] if layer is not None else adata.X
+    ad = sc.AnnData(X=X.copy())
+    sc.pp.normalize_total(ad, target_sum=1e4)
+    sc.pp.log1p(ad)
+    sc.pp.scale(ad, max_value=10)
+    sc.pp.pca(ad, n_comps=n_comps, random_state=seed)
+    L = ad.varm["PCs"] * np.sqrt(ad.uns["pca"]["variance"])[None, :]
+    return torch.as_tensor(np.asarray(L), dtype=torch.float32)
+
+
+def shuffled_semantic_map(semantic_map, seed=0):
+    """Matched null: permute embedding ROWS among the vocabulary-covered genes.
+
+    Preferred over an i.i.d. Gaussian map as the "does the embedding matter" control. A Gaussian map
+    is not moment-matched to a real embedding — its per-factor cosine spread is much wider, which on
+    haniffa_cd8 put ``frac(logit < -3)`` at 0.115 vs 0.734 for the real map, i.e. the control differed
+    in sharpness as well as in content. A row permutation leaves the embedding's geometry (cosine
+    distribution, anisotropy, cluster structure) exactly intact and destroys only the gene-to-vector
+    correspondence, which is the thing being tested.
+
+    Zero (vocabulary-missing) rows stay zero so the permutation cannot change which genes are covered.
+    """
+    sm = torch.as_tensor(semantic_map).float().clone()
+    valid = torch.norm(sm, p=2, dim=1) > 0
+    idx = torch.nonzero(valid, as_tuple=True)[0]
+    perm = idx[torch.randperm(idx.numel(), generator=torch.Generator().manual_seed(seed))]
+    sm[idx] = sm[perm]
+    return sm
 
 
 # ---------------------------------------------------------------------------
@@ -149,7 +362,22 @@ def get_or_build_genept_map(
 
     if cache_path.exists():
         print(f"Loading cached GenePT map from {cache_path}")
-        return torch.load(cache_path, weights_only=False)
+        obj = torch.load(cache_path, weights_only=False)
+        # same trap as the Geneformer cache: keyed on the path alone, a changed gene set returns a
+        # misaligned map instead of an error
+        if isinstance(obj, dict) and "map" in obj:
+            if list(obj.get("genes", [])) != list(map(str, adata.var_names)):
+                raise ValueError(
+                    f"{cache_path} was built for a different gene set than this adata "
+                    f"({len(obj.get('genes', []))} vs {adata.n_vars} genes). Use a new filename."
+                )
+            return obj["map"]
+        if obj.shape[0] != adata.n_vars:
+            raise ValueError(
+                f"{cache_path} has {obj.shape[0]} rows but adata has {adata.n_vars} genes"
+            )
+        print("  (legacy cache without gene names — row alignment is assumed, not verified)")
+        return obj
 
     if not pickle_path.exists():
         zip_path = pickle_path.with_name("GenePT_emebdding_v2.zip")
@@ -200,7 +428,7 @@ def get_or_build_genept_map(
     )
 
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(sm, cache_path)
+    torch.save({"map": sm, "genes": list(map(str, adata.var_names))}, cache_path)
     print(f"  cached aligned map to {cache_path}")
     return sm
 
@@ -229,14 +457,21 @@ def train_or_load_semantic_scvi(
     check_val_every_n_epoch: int = 1,
     labels_key: str = "cell_type",
     batch_key: str | None = None,
+    seed: int | None = None,
     **kwargs,
 ):
     """Train (or reload from cache) ``SemanticSCVI``.
 
     Cache layout: scvi-tools' native ``model.save(<dir>)`` artifacts under
-    ``cache_dir``. ``force_train=True`` retrains and overwrites the cache.
+    ``cache_dir``. ``force_train=True`` retrains and overwrites the cache. ``seed`` sets
+    ``scvi.settings.seed`` before the model is built (None = leave the global seed alone, which is
+    what every pre-Stage-2 run did); the caller must key ``cache_dir`` on it.
     """
     cache_dir = Path(cache_dir)
+    if seed is not None:
+        import scvi
+
+        scvi.settings.seed = int(seed)
     SemanticSCVI.setup_anndata(
         adata, layer=None, labels_key=labels_key, batch_key=batch_key,
     )
@@ -247,7 +482,7 @@ def train_or_load_semantic_scvi(
             _log(f"  loaded SemanticSCVI from {cache_dir}")
             return model
         except Exception as exc:
-            _log(f"  load failed ({exc!r}); retraining")
+            _log(f"  !! CACHE LOAD FAILED -- RETRAINING from scratch ({exc!r})")
 
     _log(
         f"Training SemanticSCVI (max_epochs={max_epochs}, warmup_epochs={warmup_epochs}, "
@@ -360,7 +595,7 @@ def train_or_load_semantic_scviva(
                 _log(f"  loaded {label} from {stage_dir}")
                 return m
             except Exception as exc:
-                _log(f"  load failed ({exc!r}); retraining {label}")
+                _log(f"  !! CACHE LOAD FAILED -- RETRAINING {label} ({exc!r})")
         _log(
             f"Training {label} (max_epochs={max_epochs}, warmup_epochs={warmup_epochs}, "
             f"gate_mode={stage_kwargs.get('gate_mode', 'hard')}, "
@@ -407,9 +642,14 @@ def train_or_load_nonneg_ldvae(
     force_train: bool,
     max_epochs: int,
     batch_key: str | None = None,
+    n_epochs_kl_warmup: int = 100,
     **kwargs,
 ):
-    """Train (or reload from cache) ``LinearSCVI`` with ``weights_positive=True``."""
+    """Train (or reload from cache) ``LinearSCVI`` with ``weights_positive=True``.
+
+    ``n_epochs_kl_warmup`` is set by the caller (``bench_config.LDVAE_KL_WARMUP``); 0 = full KL from epoch 0,
+    the semantic arm's schedule. scvi's own default (400) would never reach full KL in 250 epochs.
+    """
     cache_dir = Path(cache_dir)
     LinearSCVI.setup_anndata(adata, layer=None, batch_key=batch_key)
     kwargs.setdefault("weights_positive", True)
@@ -420,13 +660,62 @@ def train_or_load_nonneg_ldvae(
             _log(f"  loaded LDVAE+ from {cache_dir}")
             return model
         except Exception as exc:
-            _log(f"  load failed ({exc!r}); retraining")
+            _log(f"  !! CACHE LOAD FAILED -- RETRAINING from scratch ({exc!r})")
 
-    _log(f"Training LDVAE+ (max_epochs={max_epochs})...")
+    _log(f"Training LDVAE+ (max_epochs={max_epochs}, n_epochs_kl_warmup={n_epochs_kl_warmup})...")
     model = LinearSCVI(adata, **kwargs)
     t0 = time.time()
-    model.train(max_epochs=max_epochs)
+    model.train(max_epochs=max_epochs, plan_kwargs={"n_epochs_kl_warmup": n_epochs_kl_warmup})
     _log(f"  LDVAE+ done in {time.time() - t0:.1f}s")
+    cache_dir.parent.mkdir(parents=True, exist_ok=True)
+    model.save(str(cache_dir), overwrite=True)
+    _log(f"  saved to {cache_dir}")
+    return model
+
+
+def train_or_load_scvi(
+    adata,
+    *,
+    cache_dir: Path,
+    force_train: bool,
+    max_epochs: int,
+    n_epochs_kl_warmup: int = 400,
+    train_size: float = 0.9,
+    check_val_every_n_epoch: int = 1,
+    labels_key: str | None = None,
+    batch_key: str | None = None,
+    **kwargs,
+):
+    """Train (or reload from cache) plain ``scvi.model.SCVI``.
+
+    Same shape as the other trainers so a caller can dispatch over model types uniformly.
+    ``n_epochs_kl_warmup`` is plumbed through ``plan_kwargs`` (``SCVI.train`` has no such
+    argument), which is what makes the KL schedule comparable to ``train_or_load_semantic_scvi``.
+    Note ``gene_likelihood`` defaults to ``"zinb"`` in ``SCVI`` — pass ``"nb"`` explicitly to match
+    the LDVAE-family arms, and ``use_batch_norm="encoder"`` to match their ``use_batch_norm=False``
+    (which only disables the *decoder* batch norm).
+    """
+    cache_dir = Path(cache_dir)
+    SCVI.setup_anndata(adata, layer=None, labels_key=labels_key, batch_key=batch_key)
+
+    if cache_dir.exists() and not force_train:
+        try:
+            model = SCVI.load(str(cache_dir), adata=adata)
+            _log(f"  loaded SCVI from {cache_dir}")
+            return model
+        except Exception as exc:
+            _log(f"  !! CACHE LOAD FAILED -- RETRAINING from scratch ({exc!r})")
+
+    _log(f"Training SCVI (max_epochs={max_epochs}, n_epochs_kl_warmup={n_epochs_kl_warmup})...")
+    model = SCVI(adata, **kwargs)
+    t0 = time.time()
+    model.train(
+        max_epochs=max_epochs,
+        train_size=train_size,
+        check_val_every_n_epoch=check_val_every_n_epoch,
+        plan_kwargs={"n_epochs_kl_warmup": n_epochs_kl_warmup},
+    )
+    _log(f"  SCVI done in {time.time() - t0:.1f}s")
     cache_dir.parent.mkdir(parents=True, exist_ok=True)
     model.save(str(cache_dir), overwrite=True)
     _log(f"  saved to {cache_dir}")
@@ -616,7 +905,7 @@ def train_or_load_expimap(
             _log(f"  loaded EXPIMAP from {cache_dir}")
             return model
         except Exception as exc:
-            _log(f"  load failed ({exc!r}); retraining")
+            _log(f"  !! CACHE LOAD FAILED -- RETRAINING from scratch ({exc!r})")
 
     _log(f"Training EXPIMAP (n_epochs={n_epochs}, alpha={alpha}, alpha_kl={alpha_kl})...")
     model = sca.models.EXPIMAP(
